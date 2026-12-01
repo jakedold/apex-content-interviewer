@@ -171,7 +171,7 @@ test('the article writers are told to produce the 4-item FAQ block the publisher
 });
 
 test('a re-send updates the article\'s existing WordPress post, never a new one, even if its slug changed in WordPress', () => {
-  const context = { ...prepare(row(verifiedConfig))[0].json, prior_wordpress_post_id: '55' };
+  const context = { ...prepare(row(verifiedConfig))[0].json, prior_wordpress_post_id: '55', prior_wordpress_url: 'https://apexparent.hostmanpowered.com/test001/blog/test-article/' };
   const choose = (posts) => new Function('$input', '$', chooseSource)({ all: () => posts.map((json) => ({ json })) }, () => ({ first: () => ({ json: context }) }))[0].json;
   const found = choose([{ id: 55, slug: 'test-article', date: '2026-09-01T12:00:00' }]);
   assert.equal(found.existing_post_id, '55');
@@ -357,4 +357,17 @@ test('one type scale and spacing for every article, whatever the site theme sets
   assert.match(layoutCode, /@media\(max-width:767px\)\{\.aac-article-main p,\.aac-article-main li\{font-size:1rem!important/);
   assert.match(layoutCode, /@media\(max-width:400px\)/);
   assert.doesNotMatch(layoutCode.match(/One type scale[\s\S]*?\.aac-faq-item summary\{list-style:none\}/)[0], /font-family/, 'each site keeps its own font');
+});
+
+test('after a practice moves to another WordPress site, a re-send creates a new post there instead of reusing the old post number', () => {
+  const base = prepare(row(verifiedConfig))[0].json; // publishes to apexparent.hostmanpowered.com/test001
+  const choose = (priorUrl, posts = []) => new Function('$input', '$', chooseSource)({ all: () => posts.map((json) => ({ json })) },
+    () => ({ first: () => ({ json: { ...base, prior_wordpress_post_id: '55', prior_wordpress_url: priorUrl } }) }))[0].json;
+  const moved = choose('https://apexparent.hostmanpowered.com/dfw-22/blog/test-article/');
+  assert.equal(moved.existing_post_id, null, 'post 55 belongs to the old site');
+  assert.match(moved.wordpress_publish_url, /\/test001\/wp-json\/wp\/v2\/posts$/);
+  // A site whose path only starts the same way is still a different site.
+  assert.equal(choose('https://apexparent.hostmanpowered.com/test0012/blog/test-article/').existing_post_id, null);
+  // Same site: the recorded post is updated, as before.
+  assert.equal(choose('https://apexparent.hostmanpowered.com/test001/blog/test-article/').existing_post_id, '55');
 });

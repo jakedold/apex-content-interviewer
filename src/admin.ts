@@ -718,6 +718,7 @@ function campaignCard(campaign: Campaign): string {
         <div class="admin-campaign-actions">
           <button class="admin-text-button" type="button" data-export-campaign="${escapeHtml(campaign.campaign_id)}">Download status CSV</button>
           <button class="admin-text-button" type="button" data-duplicate-campaign="${escapeHtml(campaign.campaign_id)}">Duplicate</button>
+          ${!archived && canAct('export_interview_links') ? `<button class="admin-text-button" type="button" data-export-links="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}">Export interview links</button>` : ''}
           <button class="admin-text-button" type="button" data-campaign-action="${archiveAction}" data-campaign-id="${escapeHtml(campaign.campaign_id)}" ${canArchive ? '' : 'disabled'}>${archived ? 'Restore' : 'Archive'}</button>
         </div>
       </div>
@@ -795,6 +796,70 @@ function attachCampaignCardActions(): void {
   }
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-duplicate-campaign]')) {
     button.addEventListener('click', () => void duplicateCampaign(button.dataset.duplicateCampaign ?? ''));
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-export-links]')) {
+    button.addEventListener('click', () => void exportInterviewLinks(button));
+  }
+}
+
+type ExportedLink = { doctor_id: string; doctor_name: string; credentials: string | null; email: string; practice_name: string | null;
+  topic_sort_order: number | string; topic_title: string; interview_url: string };
+
+const csvCell = (value: unknown): string => {
+  const text = String(value ?? '');
+  return /[",\n\r]/.test(text) ? `"${text.replace(/"/g, '""')}"` : text;
+};
+
+// Fresh interview links for the doctors still to interview (no interview yet, practice not covered), one row per doctor
+// with every topic's link, for example to paste into Empower tasks. No email is sent; earlier links keep working.
+async function exportInterviewLinks(button: HTMLButtonElement): Promise<void> {
+  const campaignId = button.dataset.exportLinks ?? '';
+  const campaignName = button.dataset.campaignName ?? campaignId;
+  if (!campaignId) return;
+  const confirmed = window.confirm(`Create fresh interview links for every doctor in "${campaignName}" who has not recorded an interview yet (and whose practice has no article yet)?\n\nNo email is sent, and the links in their invitations keep working. Each link lets whoever has it record an interview as that doctor, so share the spreadsheet only with the doctor it belongs to (for example, in a private Empower task).`);
+  if (!confirmed) return;
+  const originalText = button.textContent || 'Export interview links';
+  button.disabled = true;
+  button.textContent = 'Creating links…';
+  setCampaignMessage('');
+  try {
+    const result = await postAdminCommand({ action: 'export_interview_links', campaign_id: campaignId });
+    const links = (Array.isArray(result.links) ? result.links : []) as ExportedLink[];
+    if (!links.length) {
+      setCampaignMessage('Everyone in this campaign has recorded an interview or is covered by a colleague, so there were no links to create.');
+      return;
+    }
+    const doctors = new Map<string, ExportedLink[]>();
+    for (const link of links) {
+      if (!doctors.has(link.doctor_id)) doctors.set(link.doctor_id, []);
+      doctors.get(link.doctor_id)?.push(link);
+    }
+    const topicCount = Math.max(...[...doctors.values()].map((rows) => rows.length));
+    const header = ['Doctor', 'Credentials', 'Email', 'Practice'];
+    for (let index = 1; index <= topicCount; index += 1) header.push(`Topic ${index}`, `Link ${index}`);
+    const lines = [header.map(csvCell).join(',')];
+    for (const rows of doctors.values()) {
+      rows.sort((a, b) => Number(a.topic_sort_order) - Number(b.topic_sort_order));
+      const first = rows[0];
+      const cells: unknown[] = [first.doctor_name, first.credentials ?? '', first.email, first.practice_name ?? ''];
+      for (const row of rows) cells.push(row.topic_title, row.interview_url);
+      lines.push(cells.map(csvCell).join(','));
+    }
+    const blob = new Blob([lines.join('\r\n') + '\r\n'], { type: 'text/csv;charset=utf-8' });
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = `aac-interview-links-${campaignId.replace(/[^A-Za-z0-9_-]/g, '_')}.csv`;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    setCampaignMessage(`Interview links created for ${doctors.size} doctor${doctors.size === 1 ? '' : 's'} and downloaded. No emails were sent.`);
+  } catch (error) {
+    setCampaignMessage(friendlyCommandError(error));
+  } finally {
+    button.disabled = false;
+    button.textContent = originalText;
   }
 }
 

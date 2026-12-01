@@ -764,3 +764,29 @@ test('more than one doctor at a practice: a friendly heads-up, saved interviews,
   assert.match(sql, /Choose a slug that is different from the topic slug/);
   assert.match(sql, /'interview\.publishing_override_set'/);
 });
+
+test('interview links can be exported for doctors still to interview, without sending email', () => {
+  const normalizer = router.nodes.find((node) => node.name === 'Validate and Normalize Command').parameters.jsCode;
+  const command = new Function('$json', normalizer)({ body: { action: 'export_interview_links', actor_email: 'admin@apexdp.com', idempotency_key: 'test_idempotency_key_0006', campaign_id: 'c1' } })[0].json;
+  assert.equal(command.campaign_id, 'c1');
+  const rules = router.nodes.find((node) => node.name === 'Route Narrow Command').parameters.rules.values;
+  const index = rules.findIndex((rule) => rule.outputKey === 'export_interview_links');
+  assert.equal(router.connections['Route Narrow Command'].main[index][0].node, 'Create Links for Export');
+  assert.equal(router.connections['Create Links for Export'].main[0][0].node, 'Return Exported Links');
+  assert.equal(router.connections['Return Exported Links'], undefined, 'nothing is emailed');
+  const sql = router.nodes.find((node) => node.name === 'Create Links for Export').parameters.sqlQuery;
+  assert.match(sql, /interview deadline has passed/);
+  assert.match(sql, /r'\\S\+'\)\) >= 300\)/, 'doctors with a 300+ word interview are left out');
+  assert.match(sql, /d\.practice_id = 'practice_test_001' OR d\.practice_id NOT IN/, 'practices already covered are left out');
+  assert.match(sql, /'work_item\.archived'/, 'archived rows are left out');
+  assert.match(sql, /INSERT INTO `[^`]+\.interview_links`/);
+  assert.doesNotMatch(sql, /SET status = 'SUPERSEDED'/, 'earlier links keep working');
+  assert.match(sql, /'interview\.links_exported'/);
+  assert.match(sql, /TO_HEX\(SHA256\(raw_token\)\)/, 'only the fingerprint of each link is stored');
+  const respond = router.nodes.find((node) => node.name === 'Return Exported Links').parameters.responseBody;
+  assert.match(respond, /links: JSON\.parse\(\$json\.links_json \|\| '\[\]'\)/);
+  assert.match(admin, /'export_interview_links'/);
+  assert.match(client, /data-export-links=/);
+  assert.match(client, /action: 'export_interview_links'/);
+  assert.match(client, /No email is sent, and the links in their invitations keep working/);
+});

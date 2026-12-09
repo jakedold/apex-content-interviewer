@@ -790,3 +790,25 @@ test('interview links can be exported for doctors still to interview, without se
   assert.match(client, /action: 'export_interview_links'/);
   assert.match(client, /No email is sent, and the links in their invitations keep working/);
 });
+
+test('a campaign deadline can be changed, and every unused interview link moves with it', () => {
+  const normalizer = router.nodes.find((node) => node.name === 'Validate and Normalize Command').parameters.jsCode;
+  const run = (deadline) => new Function('$json', normalizer)({ body: { action: 'change_campaign_deadline', actor_email: 'admin@apexdp.com', idempotency_key: 'test_idempotency_key_0007', campaign_id: 'c1', interview_deadline: deadline } })[0].json;
+  assert.equal(run('2026-12-18').interview_deadline, '2026-12-18');
+  assert.throws(() => run('12/18/2026'), /YYYY-MM-DD/);
+  assert.throws(() => run('2026-02-30'), /not a valid calendar date/);
+  const rules = router.nodes.find((node) => node.name === 'Route Narrow Command').parameters.rules.values;
+  const index = rules.findIndex((rule) => rule.outputKey === 'change_campaign_deadline');
+  assert.equal(router.connections['Route Narrow Command'].main[index][0].node, 'Change Campaign Deadline');
+  assert.equal(router.connections['Change Campaign Deadline'].main[0][0].node, 'Return Deadline Result');
+  const sql = router.nodes.find((node) => node.name === 'Change Campaign Deadline').parameters.sqlQuery;
+  assert.match(sql, /The new deadline must be today or later/);
+  assert.match(sql, /UPDATE `[^`]+\.campaigns` SET interview_deadline = SAFE_CAST\(@interview_deadline AS DATE\)/);
+  assert.match(sql, /UPDATE `[^`]+\.interview_links`\nSET expires_at = TIMESTAMP\(DATETIME\(DATE_ADD\(SAFE_CAST\(@interview_deadline AS DATE\), INTERVAL 1 DAY\), TIME '00:00:00'\), 'America\/Chicago'\)\nWHERE campaign_id = @campaign_id AND used_at IS NULL AND status IN \('READY', 'OPENED'\);/);
+  assert.match(sql, /'campaign\.deadline_changed'/);
+  // Reminders (26) are timed from the campaign deadline, so they follow the new date.
+  assert.match(read('n8n/26-interview-reminders.json'), /\$\.interview_deadline/);
+  assert.match(admin, /'change_campaign_deadline'/);
+  assert.match(client, /data-change-deadline=/);
+  assert.match(client, /action: 'change_campaign_deadline'/);
+});

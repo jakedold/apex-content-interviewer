@@ -718,6 +718,7 @@ function campaignCard(campaign: Campaign): string {
         <div class="admin-campaign-actions">
           <button class="admin-text-button" type="button" data-export-campaign="${escapeHtml(campaign.campaign_id)}">Download status CSV</button>
           <button class="admin-text-button" type="button" data-duplicate-campaign="${escapeHtml(campaign.campaign_id)}">Duplicate</button>
+          ${!archived && canAct('change_campaign_deadline') ? `<button class="admin-text-button" type="button" data-change-deadline="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}" data-current-deadline="${escapeHtml(String(campaign.interview_deadline ?? '').slice(0, 10))}">Change deadline</button>` : ''}
           ${!archived && canAct('export_interview_links') ? `<button class="admin-text-button" type="button" data-export-links="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}">Export interview links</button>` : ''}
           <button class="admin-text-button" type="button" data-campaign-action="${archiveAction}" data-campaign-id="${escapeHtml(campaign.campaign_id)}" ${canArchive ? '' : 'disabled'}>${archived ? 'Restore' : 'Archive'}</button>
         </div>
@@ -799,6 +800,40 @@ function attachCampaignCardActions(): void {
   }
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-export-links]')) {
     button.addEventListener('click', () => void exportInterviewLinks(button));
+  }
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-change-deadline]')) {
+    button.addEventListener('click', () => void changeCampaignDeadline(button));
+  }
+}
+
+// Moves the campaign's interview deadline; every unused interview link (invitation, reminder, resent, exported) moves with
+// it. Reminders follow the new date. No email is sent about the change.
+async function changeCampaignDeadline(button: HTMLButtonElement): Promise<void> {
+  const campaignId = button.dataset.changeDeadline ?? '';
+  const campaignName = button.dataset.campaignName ?? campaignId;
+  const current = button.dataset.currentDeadline ?? '';
+  if (!campaignId) return;
+  const answer = window.prompt(`New interview deadline for "${campaignName}" (YYYY-MM-DD)${current ? `\nCurrent deadline: ${current}` : '\nThis campaign has no deadline now.'}\n\nEvery interview link that has not been used yet will work until 11:59 PM Central on the new date. Reminders follow the new date. No email is sent about the change.`, current);
+  if (answer === null) return;
+  const deadline = answer.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(deadline)) {
+    setCampaignMessage('Enter the new deadline as YYYY-MM-DD, for example 2026-12-18.');
+    return;
+  }
+  const originalText = button.textContent || 'Change deadline';
+  button.disabled = true;
+  button.textContent = 'Saving…';
+  setCampaignMessage('');
+  try {
+    const result = await postAdminCommand({ action: 'change_campaign_deadline', campaign_id: campaignId, interview_deadline: deadline });
+    const links = Number(result.open_link_count ?? 0);
+    setCampaignMessage(`Deadline changed to ${deadline}. ${links} open interview link${links === 1 ? '' : 's'} now work until 11:59 PM Central that day.`);
+    await initializeAdmin();
+  } catch (error) {
+    setCampaignMessage(friendlyCommandError(error));
+  } finally {
+    button.disabled = false;
+    button.textContent = originalText;
   }
 }
 

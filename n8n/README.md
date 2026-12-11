@@ -34,6 +34,7 @@ Version-controlled workflow exports:
   - without a deadline: one reminder 10 days after the invitation.
 
   Each reminder goes out once, never within 2 days of the invitation, and only to doctors who have not finished an interview. Reminders stop when a colleague at the same practice finishes one or the doctor's row is archived. Built by `scripts/build-interview-reminders.mjs`. Inactive in the export: connect Google BigQuery, test manually, then activate.
+- `27-create-practice-articles.json` — started by the dashboard's **Practice articles** panel through workflow 24 (`create_practice_articles`). For each active campaign topic it writes one practice-voice article (no byline or doctor bio) from the doctors' articles on that topic, using the article master prompt plus `prompts/practice-article-prompt.md`, checks it (H1, SEO comments, 4-item FAQ, allowed website fields only, no byline, bio, or source doctor names), and saves the result or the failure reason as a `practice_article.generated` or `practice_article.failed` workflow event. Nothing is published or emailed. Built by `scripts/build-practice-articles.mjs`. After importing, connect BigQuery on both database steps and OpenAI on **Write Practice Article**, then choose this workflow in workflow 24's **Start Practice Articles** step.
 - `17-doctor-review-reminders.json`
 - `18-send-marketing-review-invitation.json`
 - `19-prestonwood-wordpress-draft-pilot.json` — isolated manual credential/subsite check; creates only a fixed internal draft at Prestonwood and is not part of the article pipeline

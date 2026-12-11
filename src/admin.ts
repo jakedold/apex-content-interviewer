@@ -720,6 +720,7 @@ function campaignCard(campaign: Campaign): string {
           <button class="admin-text-button" type="button" data-duplicate-campaign="${escapeHtml(campaign.campaign_id)}">Duplicate</button>
           ${!archived && canAct('change_campaign_deadline') ? `<button class="admin-text-button" type="button" data-change-deadline="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}" data-current-deadline="${escapeHtml(String(campaign.interview_deadline ?? '').slice(0, 10))}">Change deadline</button>` : ''}
           ${!archived && canAct('export_interview_links') ? `<button class="admin-text-button" type="button" data-export-links="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}">Export interview links</button>` : ''}
+          ${campaign.preview_only ? '' : `<button class="admin-text-button" type="button" data-practice-articles="${escapeHtml(campaign.campaign_id)}" aria-expanded="false">Practice articles</button>`}
           <button class="admin-text-button" type="button" data-campaign-action="${archiveAction}" data-campaign-id="${escapeHtml(campaign.campaign_id)}" ${canArchive ? '' : 'disabled'}>${archived ? 'Restore' : 'Archive'}</button>
         </div>
       </div>
@@ -735,6 +736,7 @@ function campaignCard(campaign: Campaign): string {
         <span>${campaign.preview_only ? 'Presentation preview · transcript only' : campaign.require_marketing_approval ? 'Marketing approval required' : 'Direct publishing path'}</span>
         ${numberValue(campaign.issue_count) ? `<strong class="admin-issue-count">${numberValue(campaign.issue_count)} issue${numberValue(campaign.issue_count) === 1 ? '' : 's'}</strong>` : '<strong class="admin-clear">No current issues</strong>'}
       </footer>
+      ${campaign.preview_only ? '' : `<div class="admin-practice-articles" data-practice-panel="${escapeHtml(campaign.campaign_id)}" hidden></div>`}
     </article>`;
 }
 
@@ -804,6 +806,174 @@ function attachCampaignCardActions(): void {
   for (const button of document.querySelectorAll<HTMLButtonElement>('[data-change-deadline]')) {
     button.addEventListener('click', () => void changeCampaignDeadline(button));
   }
+  for (const button of document.querySelectorAll<HTMLButtonElement>('[data-practice-articles]')) {
+    button.addEventListener('click', () => void togglePracticeArticles(button));
+  }
+}
+
+// Practice articles: one practice-voice article per campaign topic (no byline or doctor bio), written in the background
+// (workflow 27) from the doctors' articles, for practices whose doctors did not record an interview. The marketing team
+// downloads each article and the practice list, then posts them; nothing is published or emailed from here.
+type PracticeArticleTopic = { topic_id: string; topic_title: string; featured_image_source_url: string; featured_image_alt_text: string;
+  wordpress_slug: string; generated_at: string | null; source_count: number; article_html: string; review_document_markdown: string;
+  metadata: Record<string, unknown>; failed_at: string | null; failed_reason: string | null };
+type PracticeArticlesData = { campaign_id: string; campaign_name: string; requested_at: string | null; topics: PracticeArticleTopic[];
+  practices: Array<{ practice_id: string; practice_name: string | null; website_domain: string | null; topic_id: string | null }> };
+const practiceArticles = new Map<string, PracticeArticlesData>();
+
+function practicePanel(campaignId: string): HTMLElement | null {
+  return [...document.querySelectorAll<HTMLElement>('[data-practice-panel]')].find((panel) => panel.dataset.practicePanel === campaignId) ?? null;
+}
+
+async function togglePracticeArticles(button: HTMLButtonElement): Promise<void> {
+  const campaignId = button.dataset.practiceArticles ?? '';
+  const panel = practicePanel(campaignId);
+  if (!campaignId || !panel) return;
+  if (!panel.hidden) {
+    panel.hidden = true;
+    button.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  panel.hidden = false;
+  button.setAttribute('aria-expanded', 'true');
+  await loadPracticeArticles(campaignId);
+}
+
+async function loadPracticeArticles(campaignId: string, note = ''): Promise<void> {
+  const panel = practicePanel(campaignId);
+  if (!panel) return;
+  panel.innerHTML = '<p class="admin-practice-note">Loading practice articles…</p>';
+  try {
+    const response = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/practice-articles`, { headers: { Accept: 'application/json' } });
+    const body = await response.json() as PracticeArticlesData & ApiError;
+    if (!response.ok) throw new Error(body.message || 'The practice articles could not be loaded.');
+    practiceArticles.set(campaignId, body);
+    renderPracticeArticles(campaignId, note);
+  } catch (error) {
+    panel.innerHTML = `<p class="admin-practice-note">${escapeHtml(error instanceof Error ? error.message : 'The practice articles could not be loaded.')}</p>`;
+  }
+}
+
+function practiceTopicStatus(topic: PracticeArticleTopic, requestedAt: string | null): string {
+  const writing = Boolean(requestedAt && (!topic.generated_at || requestedAt > topic.generated_at) && (!topic.failed_at || requestedAt > topic.failed_at));
+  if (writing) return `Being written (requested ${escapeHtml(formatDate(requestedAt, true))}). This usually takes 5 to 20 minutes; refresh to check.`;
+  if (topic.failed_at) return `Not written: ${escapeHtml(topic.failed_reason || 'the article could not be written.')} (${escapeHtml(formatDate(topic.failed_at, true))})`;
+  if (topic.generated_at) {
+    const sources = topic.source_count ? `from ${topic.source_count} doctor article${topic.source_count === 1 ? '' : 's'}` : 'from research only (no doctor articles on this topic)';
+    return `Ready · written ${escapeHtml(formatDate(topic.generated_at, true))}, ${sources}`;
+  }
+  return 'Not written yet';
+}
+
+function renderPracticeArticles(campaignId: string, note = ''): void {
+  const panel = practicePanel(campaignId);
+  const data = practiceArticles.get(campaignId);
+  if (!panel || !data) return;
+  const counts = new Map<string, number>();
+  for (const practice of data.practices) if (practice.topic_id) counts.set(practice.topic_id, (counts.get(practice.topic_id) ?? 0) + 1);
+  const anyWritten = data.topics.some((topic) => topic.generated_at);
+  const canWrite = canAct('create_practice_articles');
+  panel.innerHTML = `
+    <h4>Practice articles</h4>
+    <p class="admin-practice-note">One article per topic, written in the practice's voice with no byline or doctor bio, from this month's doctor articles on that topic. They are for the <strong>${data.practices.length}</strong> practice${data.practices.length === 1 ? '' : 's'} with no completed interview, and each practice is assigned one topic in turn, so each article appears on as few websites as possible. Write them after the interview deadline. Nothing is published or emailed from here.</p>
+    <ul class="admin-practice-topics">
+      ${data.topics.map((topic) => `
+        <li>
+          <div><strong>${escapeHtml(topic.topic_title)}</strong><span>${practiceTopicStatus(topic, data.requested_at)}</span>
+            <small>Assigned to ${counts.get(topic.topic_id) ?? 0} practice${(counts.get(topic.topic_id) ?? 0) === 1 ? '' : 's'}</small></div>
+          ${topic.generated_at ? `<button class="admin-text-button" type="button" data-practice-download="${escapeHtml(topic.topic_id)}">Download article</button>` : ''}
+        </li>`).join('')}
+    </ul>
+    <div class="admin-practice-actions">
+      ${canWrite ? `<button class="admin-secondary-button" type="button" data-practice-write>${anyWritten ? 'Write the articles again' : 'Write practice articles'}</button>` : ''}
+      <button class="admin-text-button" type="button" data-practice-list ${data.practices.length ? '' : 'disabled'}>Download practice list (CSV)</button>
+      <button class="admin-text-button" type="button" data-practice-refresh>Refresh</button>
+    </div>
+    <p class="admin-practice-note" role="status">${escapeHtml(note)}</p>`;
+  panel.querySelector<HTMLButtonElement>('[data-practice-write]')?.addEventListener('click', (event) => void writePracticeArticles(campaignId, event.currentTarget as HTMLButtonElement));
+  panel.querySelector<HTMLButtonElement>('[data-practice-list]')?.addEventListener('click', () => downloadPracticeList(campaignId));
+  panel.querySelector<HTMLButtonElement>('[data-practice-refresh]')?.addEventListener('click', () => void loadPracticeArticles(campaignId));
+  for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-practice-download]')) {
+    button.addEventListener('click', () => downloadPracticeArticle(campaignId, button.dataset.practiceDownload ?? ''));
+  }
+}
+
+async function writePracticeArticles(campaignId: string, button: HTMLButtonElement): Promise<void> {
+  const data = practiceArticles.get(campaignId);
+  if (!data) return;
+  const confirmed = window.confirm(`Write a practice article for each of the ${data.topics.length} topics in "${data.campaign_name}"?\n\nEach one is written from this month's doctor articles on that topic, so it is best to do this after the interview deadline. It takes about 5 to 20 minutes, and you can leave this page. Writing again replaces the articles shown here.`);
+  if (!confirmed) return;
+  button.disabled = true;
+  try {
+    await postAdminCommand({ action: 'create_practice_articles', campaign_id: campaignId });
+    await loadPracticeArticles(campaignId, 'The practice articles are being written. Refresh in a few minutes to download them.');
+  } catch (error) {
+    button.disabled = false;
+    renderPracticeArticles(campaignId, friendlyCommandError(error));
+  }
+}
+
+function saveFile(contents: string, filename: string, type: string): void {
+  const blob = new Blob([contents], { type });
+  const objectUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement('a');
+  anchor.href = objectUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+}
+
+const practiceFileName = (value: string): string => value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 60) || 'article';
+
+function practiceSlug(topic: PracticeArticleTopic): string {
+  return topic.wordpress_slug || String(topic.metadata.slug ?? '');
+}
+
+// One self-contained file per topic: the WordPress fields, the HTML to paste into the code editor, a preview, and the
+// review notes. Website fields such as [hh_short name="practice_name"] fill in on each practice's website.
+function downloadPracticeArticle(campaignId: string, topicId: string): void {
+  const data = practiceArticles.get(campaignId);
+  const topic = data?.topics.find((entry) => entry.topic_id === topicId);
+  if (!data || !topic || !topic.article_html) return;
+  const field = (label: string, value: unknown) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value ?? '') || '—')}</dd>`;
+  const practices = data.practices.filter((practice) => practice.topic_id === topicId).map((practice) => practice.practice_name ?? practice.practice_id);
+  const html = `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(String(topic.metadata.h1 ?? topic.topic_title))}</title>
+<style>body{font-family:system-ui,sans-serif;max-width:860px;margin:32px auto;padding:0 20px;line-height:1.55;color:#1d2a30}dt{font-weight:700;margin-top:10px}dd{margin:2px 0 0}textarea{width:100%;height:280px;font:12px/1.4 monospace}.box{border:1px solid #d5dee3;border-radius:8px;padding:6px 24px 20px;margin-top:12px}pre{white-space:pre-wrap;background:#f5f7f8;padding:16px;border-radius:8px}</style>
+</head><body>
+<p><strong>Practice article</strong> · ${escapeHtml(data.campaign_name)} · ${escapeHtml(topic.topic_title)}</p>
+<p>No byline or doctor bio. Website fields such as [hh_short name="practice_name"] fill in automatically on each practice's website.</p>
+<h2>WordPress fields</h2>
+<dl>${field('SEO title', topic.metadata.seo_title)}${field('Slug', practiceSlug(topic))}${field('Meta description', topic.metadata.meta_description)}${field('Focus keyphrase', topic.metadata.focus_keyphrase)}${field('Featured image', topic.featured_image_source_url)}${field('Featured image alt text', topic.featured_image_alt_text)}${field('Practices assigned this article', practices.join('; '))}</dl>
+<h2>HTML to paste into WordPress (code editor)</h2>
+<textarea readonly>${escapeHtml(topic.article_html)}</textarea>
+<h2>Preview</h2>
+<div class="box">${topic.article_html}</div>
+<h2>Review notes</h2>
+<pre>${escapeHtml(topic.review_document_markdown)}</pre>
+</body></html>
+`;
+  saveFile(html, `practice-article-${practiceFileName(topic.topic_title)}.html`, 'text/html;charset=utf-8');
+}
+
+function downloadPracticeList(campaignId: string): void {
+  const data = practiceArticles.get(campaignId);
+  if (!data) return;
+  const topics = new Map(data.topics.map((topic) => [topic.topic_id, topic]));
+  const header = ['Practice', 'Website', 'Assigned topic', 'Article status', 'Article title (H1)', 'SEO title', 'Slug', 'Meta description', 'Focus keyphrase', 'Featured image', 'Featured image alt text'];
+  const lines = [header.map(csvCell).join(',')];
+  for (const practice of data.practices) {
+    const topic = practice.topic_id ? topics.get(practice.topic_id) : undefined;
+    lines.push([
+      practice.practice_name ?? practice.practice_id, practice.website_domain ?? '', topic?.topic_title ?? '',
+      topic?.generated_at ? 'Ready' : 'Not written yet', topic?.metadata.h1 ?? '', topic?.metadata.seo_title ?? '',
+      topic ? practiceSlug(topic) : '', topic?.metadata.meta_description ?? '', topic?.metadata.focus_keyphrase ?? '',
+      topic?.featured_image_source_url ?? '', topic?.featured_image_alt_text ?? '',
+    ].map(csvCell).join(','));
+  }
+  saveFile(`\uFEFF${lines.join('\r\n')}\r\n`, `aac-practice-articles-${campaignId.replace(/[^A-Za-z0-9_-]/g, '_')}.csv`, 'text/csv;charset=utf-8');
 }
 
 // Moves the campaign's interview deadline; every unused interview link (invitation, reminder, resent, exported) moves with

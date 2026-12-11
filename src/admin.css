@@ -294,6 +294,15 @@
 .admin-campaign-stats span { color: #7d888e; font-size: 11px; }
 .admin-campaign-stats strong { display: block; margin-bottom: 3px; color: #304852; font-size: 18px; }
 .admin-campaign-card footer { display: flex; justify-content: space-between; gap: 15px; margin-top: 18px; padding-top: 15px; border-top: 1px solid #e2e8ec; color: #79858b; font-size: 11px; }
+.admin-practice-articles { margin-top: 16px; padding-top: 14px; border-top: 1px solid #e2e8ec; }
+.admin-practice-articles h4 { margin: 0 0 6px; font-size: 13px; }
+.admin-practice-note { margin: 6px 0; color: #5d6b72; font-size: 12px; line-height: 1.5; }
+.admin-practice-topics { list-style: none; margin: 10px 0; padding: 0; display: grid; gap: 8px; }
+.admin-practice-topics li { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; padding: 10px 12px; border: 1px solid #e2e8ec; border-radius: 7px; background: #fff; }
+.admin-practice-topics li div { display: grid; gap: 3px; font-size: 12px; }
+.admin-practice-topics li span { color: #4c5a61; }
+.admin-practice-topics li small { color: #79858b; }
+.admin-practice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 .admin-issue-count { color: #a13d34; }
 .admin-clear { color: #577d36; }
 

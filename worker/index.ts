@@ -1,4 +1,4 @@
-import { handleAdminCampaignChecks, handleAdminCampaignStatusCsv, handleAdminCampaignTemplate, handleAdminCommand, handleAdminOverview, handleAdminWorkItem } from './admin';
+import { handleAdminCampaignChecks, handleAdminCampaignStatusCsv, handleAdminCampaignTemplate, handleAdminCommand, handleAdminOverview, handleAdminPracticeArticles, handleAdminWorkItem } from './admin';
 
 const ROUTES: Readonly<Record<string, string>> = {
   '/api/validate': '/webhook/aac/interview/validate',
@@ -39,6 +39,14 @@ export default {
         return new Response(null, { status: 405, headers: { Allow: 'GET' } });
       }
       return handleAdminCampaignStatusCsv(request, env, decodeURIComponent(campaignStatusMatch[1]));
+    }
+
+    const practiceArticlesMatch = url.pathname.match(/^\/api\/admin\/campaigns\/([^/]+)\/practice-articles$/);
+    if (practiceArticlesMatch) {
+      if (request.method !== 'GET') {
+        return new Response(null, { status: 405, headers: { Allow: 'GET' } });
+      }
+      return handleAdminPracticeArticles(request, env, decodeURIComponent(practiceArticlesMatch[1]));
     }
 
     const workItemMatch = url.pathname.match(/^\/api\/admin\/work-items\/([^/]+)\/([^/]+)$/);

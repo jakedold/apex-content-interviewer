@@ -535,7 +535,7 @@ function accessManagement(viewer: AccessClaims, env: AdminEnv): Record<string, u
 }
 
 // Actions the dashboard may send to the audited n8n command workflow (24).
-const ADMIN_ACTIONS = ['approve_for_doctor', 'approve_for_marketing', 'request_marketing_changes', 'mark_live_on_website', 'republish_to_wordpress', 'resend_interview_links', 'export_interview_links', 'change_campaign_deadline', 'import_transcript', 'archive_work_item', 'restore_work_item', 'generate_article', 'launch_campaign', 'archive_campaign', 'restore_campaign'] as const;
+const ADMIN_ACTIONS = ['approve_for_doctor', 'approve_for_marketing', 'request_marketing_changes', 'mark_live_on_website', 'republish_to_wordpress', 'resend_interview_links', 'export_interview_links', 'change_campaign_deadline', 'create_practice_articles', 'import_transcript', 'archive_work_item', 'restore_work_item', 'generate_article', 'launch_campaign', 'archive_campaign', 'restore_campaign'] as const;
 
 function capabilities(viewer: AccessClaims, env: AdminEnv): Record<string, unknown> {
   const canAct = Boolean(viewer.email && actionEmails(env).includes(viewer.email) && env.ADMIN_COMMAND_SECRET && env.ADMIN_COMMAND_PATH);
@@ -627,6 +627,106 @@ export async function handleAdminCampaignStatusCsv(request: Request, env: Env, c
     });
   } catch (error) {
     console.error(JSON.stringify({ event: 'admin_campaign_status_export_failed', viewer: viewer.email ?? viewer.sub ?? 'unknown', campaignId, error: error instanceof Error ? error.message : String(error) }));
+    return unavailable(error);
+  }
+}
+
+// Practice articles: one practice-voice article per campaign topic (no byline or doctor bio), written by workflow 27
+// from the doctors' articles, for practices whose doctors did not record an interview. Read-only: returns the latest
+// article (or failed attempt) per topic and the practices still without an interview, each assigned one topic in turn
+// so the same article appears on as few websites as possible.
+function practiceArticlesQuery(project: string, dataset: string): string {
+  const table = tableFactory(project, dataset);
+  return `
+WITH topics AS (
+  SELECT t.topic_id, t.topic_title, t.topic_sort_order, t.featured_image_source_url, t.featured_image_alt_text,
+    JSON_VALUE(TO_JSON_STRING(t), '$.wordpress_slug') AS wordpress_slug
+  FROM ${table('campaign_topics')} t
+  WHERE t.campaign_id = @campaign_id AND t.active = TRUE
+), latest_results AS (
+  SELECT entity_id, event_type, event_timestamp, payload
+  FROM ${table('workflow_events')}
+  WHERE entity_type = 'campaign_topic' AND STARTS_WITH(entity_id, CONCAT(@campaign_id, ':'))
+    AND event_type IN ('practice_article.generated', 'practice_article.failed')
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id, event_type ORDER BY event_timestamp DESC) = 1
+), campaign_practices AS (
+  SELECT DISTINCT p.practice_id, p.practice_name, p.website_domain
+  FROM ${table('campaign_doctors')} cd
+  JOIN ${table('doctors')} d ON d.doctor_id = cd.doctor_id
+  JOIN ${table('practices')} p ON p.practice_id = d.practice_id
+  WHERE cd.campaign_id = @campaign_id AND p.practice_id != 'practice_test_001' AND COALESCE(p.active, TRUE)
+), participating AS (
+  -- A practice takes part when any of its doctors completed an interview of 300+ words in this campaign.
+  SELECT DISTINCT pd.practice_id
+  FROM ${table('interviews')} pi
+  JOIN ${table('doctors')} pd ON pd.doctor_id = pi.doctor_id
+  LEFT JOIN ${table('articles')} pa ON pa.interview_id = pi.interview_id
+  WHERE pi.campaign_id = @campaign_id AND pd.practice_id IS NOT NULL AND pi.completed_at IS NOT NULL
+    AND ARRAY_LENGTH(REGEXP_EXTRACT_ALL(TRIM(COALESCE(pi.transcript, '')), r'\\S+')) >= 300
+    AND COALESCE(pa.status, '') != 'DO_NOT_USE'
+)
+SELECT TO_JSON_STRING(STRUCT(
+  (SELECT campaign_name FROM ${table('campaigns')} WHERE campaign_id = @campaign_id LIMIT 1) AS campaign_name,
+  (SELECT MAX(event_timestamp) FROM ${table('workflow_events')}
+    WHERE entity_type = 'campaign' AND entity_id = @campaign_id AND event_type = 'practice_articles.requested') AS requested_at,
+  ARRAY(SELECT AS STRUCT t.topic_id, t.topic_title, t.topic_sort_order, t.featured_image_source_url, t.featured_image_alt_text,
+      t.wordpress_slug, g.event_timestamp AS generated_at, TO_JSON_STRING(g.payload) AS generated_payload,
+      f.event_timestamp AS failed_at, JSON_VALUE(f.payload, '$.error') AS failed_reason
+    FROM topics t
+    LEFT JOIN latest_results g ON g.entity_id = CONCAT(@campaign_id, ':', t.topic_id) AND g.event_type = 'practice_article.generated'
+    LEFT JOIN latest_results f ON f.entity_id = CONCAT(@campaign_id, ':', t.topic_id) AND f.event_type = 'practice_article.failed'
+    ORDER BY t.topic_sort_order) AS topics,
+  ARRAY(SELECT AS STRUCT practice_id, practice_name, website_domain FROM campaign_practices
+    WHERE practice_id NOT IN (SELECT practice_id FROM participating) ORDER BY practice_name) AS practices
+)) AS payload;`;
+}
+
+type PracticeArticleTopicRow = { topic_id: string; topic_title: string; topic_sort_order?: number | string; featured_image_source_url?: string | null;
+  featured_image_alt_text?: string | null; wordpress_slug?: string | null; generated_at?: string | null; generated_payload?: string | null;
+  failed_at?: string | null; failed_reason?: string | null };
+
+export async function handleAdminPracticeArticles(request: Request, env: Env, campaignId: string): Promise<Response> {
+  const adminEnv: AdminEnv = env;
+  const missing = configurationMissing(adminEnv);
+  if (missing.length) return Response.json({ error: 'ADMIN_CONFIGURATION_REQUIRED', message: 'The protected dashboard data connection is not configured.', missing }, { status: 503 });
+  let viewer: AccessClaims;
+  try { viewer = await authenticateAdmin(request, adminEnv); }
+  catch { return Response.json({ error: 'UNAUTHORIZED', message: 'Cloudflare Access authentication is required.' }, { status: 401 }); }
+  if (!campaignId || campaignId.length > 200) return Response.json({ error: 'INVALID_CAMPAIGN', message: 'The campaign identifier is invalid.' }, { status: 400 });
+  try {
+    const result = await queryJson(adminEnv, practiceArticlesQuery(adminEnv.BQ_PROJECT_ID, adminEnv.BQ_DATASET), [stringParameter('campaign_id', campaignId)]) as {
+      campaign_name?: string; requested_at?: string | null; topics?: PracticeArticleTopicRow[];
+      practices?: Array<{ practice_id: string; practice_name: string | null; website_domain: string | null }> };
+    if (!result.campaign_name) return Response.json({ error: 'CAMPAIGN_NOT_FOUND', message: 'That campaign was not found.' }, { status: 404 });
+    const topics = (result.topics ?? []).map((topic) => {
+      let article: Record<string, unknown> | null = null;
+      try { article = topic.generated_payload ? JSON.parse(topic.generated_payload) as Record<string, unknown> : null; } catch { article = null; }
+      const failedIsNewer = Boolean(topic.failed_at && (!topic.generated_at || topic.failed_at > topic.generated_at));
+      return {
+        topic_id: topic.topic_id,
+        topic_title: topic.topic_title,
+        featured_image_source_url: topic.featured_image_source_url ?? '',
+        featured_image_alt_text: topic.featured_image_alt_text ?? '',
+        wordpress_slug: topic.wordpress_slug ?? '',
+        generated_at: topic.generated_at ?? null,
+        source_count: article ? Number(article.source_count ?? 0) : 0,
+        article_html: article ? String(article.article_html ?? '') : '',
+        review_document_markdown: article ? String(article.review_document_markdown ?? '') : '',
+        metadata: article && article.metadata && typeof article.metadata === 'object' ? article.metadata : {},
+        failed_at: failedIsNewer ? topic.failed_at : null,
+        failed_reason: failedIsNewer ? topic.failed_reason ?? 'The article could not be written.' : null,
+      };
+    });
+    // Each practice without an interview gets one topic in turn (alphabetical by practice), spreading every article
+    // across as few websites as possible.
+    const practices = (result.practices ?? []).map((practice, index) => ({
+      ...practice,
+      topic_id: topics.length ? topics[index % topics.length].topic_id : null,
+    }));
+    return Response.json({ campaign_id: campaignId, campaign_name: result.campaign_name, requested_at: result.requested_at ?? null, topics, practices },
+      { headers: { 'Cache-Control': 'private, no-store' } });
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'admin_practice_articles_failed', viewer: viewer.email ?? viewer.sub ?? 'unknown', campaignId, error: error instanceof Error ? error.message : String(error) }));
     return unavailable(error);
   }
 }

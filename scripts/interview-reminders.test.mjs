@@ -14,7 +14,7 @@ test('interview reminders follow the campaign setting and stop when the doctor o
   assert.match(sql, /INTERVAL 3 DAY\) AND CURRENT_TIMESTAMP\(\) < deadline_end THEN 'INTERVIEW_REMINDER_3D'/);
   assert.match(sql, /TIMESTAMP_ADD\(invited_at, INTERVAL 10 DAY\) THEN 'INTERVIEW_REMINDER_10D'/);
   assert.match(sql, /cd\.invited_at <= TIMESTAMP_SUB\(CURRENT_TIMESTAMP\(\), INTERVAL 2 DAY\)/, 'none within 2 days of the invitation');
-  assert.match(sql, /cp\.doctor_id IS NULL AND pc\.practice_id IS NULL AND ar\.entity_id IS NULL/, 'stops for finished doctors, covered practices, and archived rows');
+  assert.match(sql, /cp\.doctor_id IS NULL AND pc\.site_key IS NULL AND ar\.entity_id IS NULL/, 'stops for finished doctors, covered practices, and archived rows');
   assert.match(sql, />= 300/, 'a colleague counts once their interview has 300 words or more');
   assert.match(sql, /s\.doctor_id IS NULL/, 'each reminder is sent once');
   assert.match(sql, /TO_HEX\(SHA256\(raw_token\)\)/);

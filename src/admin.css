@@ -303,6 +303,11 @@
 .admin-practice-topics li span { color: #4c5a61; }
 .admin-practice-topics li small { color: #79858b; }
 .admin-practice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.admin-practice-topics li div.admin-practice-topic-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px 10px; }
+.admin-practice-sites { width: 100%; margin: 4px 0 12px; border-collapse: collapse; font-size: 12px; }
+.admin-practice-sites th { padding: 6px 8px; color: #79858b; font-size: 11px; text-align: left; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid #e2e8ec; }
+.admin-practice-sites td { padding: 8px; vertical-align: top; border-bottom: 1px solid #eef2f4; color: #4c5a61; }
+.admin-practice-sites td small { display: block; color: #79858b; }
 .admin-issue-count { color: #a13d34; }
 .admin-clear { color: #577d36; }
 

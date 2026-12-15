@@ -111,10 +111,10 @@ test('the dashboard lists practice articles, assigns practices to topics in turn
   assert.match(admin, /practice_id != 'practice_test_001'/);
   assert.match(admin, /AS participating|participating AS/);
   assert.match(admin, /r'\\\\S\+'\)\) >= 300/, 'a practice takes part with a 300+ word interview');
-  assert.match(admin, /topics\[index % topics\.length\]\.topic_id/, 'practices are assigned to topics in turn');
+  assert.match(admin, /topicIds\[index % topicIds\.length\]/, 'practice websites are assigned to topics in turn');
   assert.match(client, /data-practice-articles=/);
   assert.match(client, /action: 'create_practice_articles'/);
   assert.match(client, /Download practice list \(CSV\)/);
   assert.match(client, /HTML to paste into WordPress/);
-  assert.match(client, /Nothing is published or emailed from here/);
+  assert.match(client, /Approve and send to WordPress/);
 });

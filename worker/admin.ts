@@ -215,7 +215,7 @@ live_articles AS (
 queue_rows AS (
   SELECT CONCAT(cd.campaign_id, ':', cd.doctor_id, IF(i.interview_id IS NULL, '', CONCAT(':', i.interview_id))) AS work_item_id,
     cd.campaign_id, c.campaign_name, cd.doctor_id, d.doctor_name, d.credentials,
-    p.practice_name, COALESCE(a.article_id, '') AS article_id,
+    p.practice_name, ${siteKeySql('p')} AS site_key, COALESCE(a.article_id, '') AS article_id,
     COALESCE(i.interview_id, '') AS interview_id,
     -- Interview length; under 300 words is too short to write an article (the same minimum the draft step enforces).
     IF(i.interview_id IS NULL, NULL, ARRAY_LENGTH(REGEXP_EXTRACT_ALL(TRIM(COALESCE(i.transcript, '')), r'\\S+'))) AS transcript_words,
@@ -556,7 +556,7 @@ function accessManagement(viewer: AccessClaims, env: AdminEnv): Record<string, u
 }
 
 // Actions the dashboard may send to the audited n8n command workflow (24).
-const ADMIN_ACTIONS = ['approve_for_doctor', 'approve_for_marketing', 'request_marketing_changes', 'mark_live_on_website', 'republish_to_wordpress', 'resend_interview_links', 'export_interview_links', 'change_campaign_deadline', 'create_practice_articles', 'import_transcript', 'archive_work_item', 'restore_work_item', 'hold_work_item', 'release_work_item', 'generate_article', 'launch_campaign', 'archive_campaign', 'restore_campaign'] as const;
+const ADMIN_ACTIONS = ['approve_for_doctor', 'approve_for_marketing', 'request_marketing_changes', 'mark_live_on_website', 'republish_to_wordpress', 'resend_interview_links', 'export_interview_links', 'change_campaign_deadline', 'create_practice_articles', 'import_transcript', 'archive_work_item', 'restore_work_item', 'hold_work_item', 'release_work_item', 'send_practice_article', 'mark_practice_article_live', 'generate_article', 'launch_campaign', 'archive_campaign', 'restore_campaign'] as const;
 
 function capabilities(viewer: AccessClaims, env: AdminEnv): Record<string, unknown> {
   const canAct = Boolean(viewer.email && actionEmails(env).includes(viewer.email) && env.ADMIN_COMMAND_SECRET && env.ADMIN_COMMAND_PATH);
@@ -652,10 +652,209 @@ export async function handleAdminCampaignStatusCsv(request: Request, env: Env, c
   }
 }
 
+// Final campaign CSV: one row per practice location in the campaign, showing the one article published for its website
+// this month (locations that share a website share a blog page, so they share the row's article): the chosen doctor's
+// article, else the practice article sent there. The chosen doctor article is the one furthest along (live, then on
+// WordPress, then sending, marketing review, doctor review), earliest first; archived, "Do not use", failed, and held
+// articles are not chosen and are listed under "Other articles for this website".
+function campaignFinalQuery(project: string, dataset: string): string {
+  const table = tableFactory(project, dataset);
+  return `
+WITH latest_articles AS (
+  SELECT * FROM ${table('articles')} WHERE campaign_id = @campaign_id
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY COALESCE(interview_id, article_id) ORDER BY created_at DESC, article_id DESC) = 1
+), work_item_decisions AS (
+  SELECT entity_id, event_type, event_timestamp FROM ${table('workflow_events')}
+  WHERE entity_type = 'work_item' AND STARTS_WITH(entity_id, CONCAT(@campaign_id, ':'))
+    AND event_type IN ('work_item.archived', 'work_item.restored')
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_timestamp DESC) = 1
+), holds AS (
+  SELECT entity_id, event_type, JSON_VALUE(payload, '$.reason') AS reason FROM ${table('workflow_events')}
+  WHERE entity_type = 'work_item' AND STARTS_WITH(entity_id, CONCAT(@campaign_id, ':'))
+    AND event_type IN ('work_item.held', 'work_item.released')
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_timestamp DESC) = 1
+), live_articles AS (
+  SELECT e.entity_id, MAX(e.event_timestamp) AS live_at
+  FROM ${table('workflow_events')} e
+  LEFT JOIN (SELECT entity_id, MAX(event_timestamp) AS resent_at FROM ${table('workflow_events')}
+    WHERE entity_type = 'article' AND event_type = 'article.resent_to_wordpress' GROUP BY entity_id) r ON r.entity_id = e.entity_id
+  WHERE e.entity_type = 'article' AND e.event_type = 'article.marked_live'
+    AND e.event_timestamp > COALESCE(r.resent_at, TIMESTAMP '1970-01-01')
+  GROUP BY e.entity_id
+), doctor_articles AS (
+  SELECT a.article_id, a.status, a.published_url, a.created_at, la.live_at,
+    CONCAT(d.doctor_name, IF(NULLIF(TRIM(d.credentials), '') IS NULL, '', CONCAT(', ', d.credentials))) AS doctor,
+    COALESCE(t.topic_title, '') AS topic_title, ${siteKeySql('ap')} AS site_key,
+    CONCAT(REGEXP_REPLACE(TRIM(ap.website_domain), r'/+$', ''), '/blog/', REGEXP_EXTRACT(a.published_url, r'/([^/?#]+)/?(?:[?#].*)?$'), '/') AS live_link,
+    -- Archived: the newer of the interview's own decision and one made for the doctor's whole row.
+    COALESCE(IF(COALESCE(w2.event_timestamp, TIMESTAMP '1970-01-01') >= COALESCE(w1.event_timestamp, TIMESTAMP '1970-01-01'),
+      w2.event_type, w1.event_type) = 'work_item.archived', FALSE) AS archived,
+    COALESCE(h.event_type = 'work_item.held', FALSE) AS held, h.reason AS hold_note,
+    CASE WHEN la.live_at IS NOT NULL AND a.status = 'PUBLISHED' THEN 0 WHEN a.status = 'PUBLISHED' THEN 1
+      WHEN a.status IN ('MARKETING_APPROVED', 'PUBLISHING') THEN 2
+      WHEN a.status IN ('DOCTOR_APPROVED', 'DOCTOR_AUTO_APPROVED', 'MARKETING_REVIEW', 'MARKETING_CHANGES_REQUESTED') THEN 3
+      ELSE 4 END AS stage_rank
+  FROM latest_articles a
+  JOIN ${table('doctors')} d ON d.doctor_id = a.doctor_id
+  JOIN ${table('practices')} ap ON ap.practice_id = a.practice_id
+  LEFT JOIN ${table('interviews')} ai ON ai.interview_id = a.interview_id
+  LEFT JOIN ${table('campaign_topics')} t ON t.topic_id = ai.topic_id
+  LEFT JOIN live_articles la ON la.entity_id = a.article_id
+  LEFT JOIN work_item_decisions w1 ON w1.entity_id = CONCAT(a.campaign_id, ':', a.doctor_id)
+  LEFT JOIN work_item_decisions w2 ON w2.entity_id = CONCAT(a.campaign_id, ':', a.doctor_id, ':', a.interview_id)
+  LEFT JOIN holds h ON h.entity_id = CONCAT(a.campaign_id, ':', a.doctor_id, ':', a.interview_id)
+  WHERE a.practice_id != 'practice_test_001'
+    AND a.status NOT IN ('DO_NOT_USE', 'REJECTED') AND NOT REGEXP_CONTAINS(a.status, r'FAILED')
+), chosen AS (
+  SELECT * FROM doctor_articles WHERE NOT archived AND NOT held
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY site_key ORDER BY stage_rank, created_at, article_id) = 1
+), others AS (
+  SELECT da.site_key, STRING_AGG(CONCAT(da.doctor, ' (', da.topic_title, '): ',
+      IF(da.archived, 'archived', IF(da.held, IF(NULLIF(TRIM(da.hold_note), '') IS NULL, 'on hold for a future month', CONCAT('on hold for a future month, ', da.hold_note)),
+        LOWER(REPLACE(da.status, '_', ' '))))), '; ' ORDER BY da.created_at) AS other_articles
+  FROM doctor_articles da LEFT JOIN chosen c ON c.article_id = da.article_id
+  WHERE c.article_id IS NULL GROUP BY da.site_key
+), ${practiceArticleSendsSql(table)}, practice_sites AS (
+  SELECT ps.*, t.topic_title, sp.website_domain,
+    CONCAT(REGEXP_REPLACE(TRIM(sp.website_domain), r'/+$', ''), '/blog/', REGEXP_EXTRACT(ps.published_url, r'/([^/?#]+)/?(?:[?#].*)?$'), '/') AS live_link
+  FROM practice_sends ps
+  LEFT JOIN ${table('campaign_topics')} t ON t.topic_id = ps.topic_id
+  LEFT JOIN ${table('practices')} sp ON sp.practice_id = ps.practice_id
+  WHERE TRUE
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY ps.site_key ORDER BY ps.requested_at DESC) = 1
+), locations AS (
+  SELECT DISTINCT p.practice_id, p.practice_name, p.website_domain, ${siteKeySql('p')} AS site_key
+  FROM ${table('campaign_doctors')} cd
+  JOIN ${table('doctors')} d ON d.doctor_id = cd.doctor_id
+  JOIN ${table('practices')} p ON p.practice_id = d.practice_id
+  WHERE cd.campaign_id = @campaign_id AND p.practice_id != 'practice_test_001'
+), site_locations AS (
+  SELECT site_key, ARRAY_AGG(STRUCT(practice_id, practice_name)) AS locs FROM locations GROUP BY site_key
+), final_rows AS (
+  SELECT l.practice_name, l.website_domain,
+    COALESCE((SELECT STRING_AGG(o.practice_name, '; ' ORDER BY o.practice_name) FROM UNNEST(sl.locs) o
+      WHERE o.practice_id != l.practice_id), '') AS shares_website_with,
+    CASE WHEN c.article_id IS NOT NULL THEN 'Doctor article' WHEN ps.site_key IS NOT NULL THEN 'Practice article' ELSE 'None yet' END AS article_type,
+    COALESCE(c.doctor, IF(ps.site_key IS NOT NULL, 'No author (practice article)', '')) AS doctor,
+    COALESCE(c.topic_title, ps.topic_title, '') AS topic,
+    CASE
+      WHEN c.article_id IS NOT NULL THEN CASE c.stage_rank
+        WHEN 0 THEN 'Published (live on the website)'
+        WHEN 1 THEN 'On WordPress, waiting to be pushed live'
+        WHEN 2 THEN 'Sending to WordPress'
+        WHEN 3 THEN 'In marketing review'
+        ELSE 'In doctor review' END
+      WHEN ps.site_key IS NOT NULL THEN CASE
+        WHEN ps.live_at IS NOT NULL AND ps.published_at IS NOT NULL AND ps.published_at >= ps.requested_at THEN 'Published (live on the website)'
+        WHEN ps.published_at IS NOT NULL AND ps.published_at >= ps.requested_at THEN 'On WordPress, waiting to be pushed live'
+        ELSE 'Sending to WordPress' END
+      ELSE 'No article yet' END AS final_status,
+    CASE
+      WHEN c.article_id IS NOT NULL THEN CASE c.stage_rank
+        WHEN 0 THEN ''
+        WHEN 1 THEN 'Push live through Headless Hostman, then mark published'
+        WHEN 2 THEN 'Check the dashboard if it is not on WordPress within 2 hours'
+        WHEN 3 THEN 'Approve and send to WordPress'
+        ELSE 'Doctor approves (or approve on their behalf)' END
+      WHEN ps.site_key IS NOT NULL THEN CASE
+        WHEN ps.live_at IS NOT NULL AND ps.published_at IS NOT NULL AND ps.published_at >= ps.requested_at THEN ''
+        WHEN ps.published_at IS NOT NULL AND ps.published_at >= ps.requested_at THEN 'Push live through Headless Hostman, then mark published in Practice articles'
+        ELSE 'Check Practice articles if it is not on WordPress within 30 minutes' END
+      ELSE 'Send a practice article (Practice articles on the campaign card)' END AS next_step,
+    COALESCE(IF(c.stage_rank <= 1, c.published_url, NULL), IF(ps.published_at IS NOT NULL, ps.published_url, NULL), '') AS wordpress_link,
+    COALESCE(IF(c.stage_rank <= 1, c.live_link, NULL), IF(ps.published_at IS NOT NULL, ps.live_link, NULL), '') AS live_link,
+    COALESCE(IF(c.stage_rank = 0, CAST(DATE(c.live_at, 'America/Chicago') AS STRING), NULL),
+      IF(ps.live_at IS NOT NULL, CAST(DATE(ps.live_at, 'America/Chicago') AS STRING), NULL), '') AS marked_published_on,
+    COALESCE(ot.other_articles, '') AS other_articles
+  FROM locations l
+  LEFT JOIN chosen c ON c.site_key = l.site_key
+  LEFT JOIN practice_sites ps ON ps.site_key = l.site_key AND c.article_id IS NULL
+  LEFT JOIN others ot ON ot.site_key = l.site_key
+  LEFT JOIN site_locations sl ON sl.site_key = l.site_key
+)
+SELECT TO_JSON_STRING(STRUCT(
+  (SELECT campaign_name FROM ${table('campaigns')} WHERE campaign_id = @campaign_id LIMIT 1) AS campaign_name,
+  ARRAY(SELECT AS STRUCT * FROM final_rows ORDER BY practice_name) AS final_rows
+)) AS payload;`;
+}
+
+export async function handleAdminCampaignFinalCsv(request: Request, env: Env, campaignId: string): Promise<Response> {
+  const adminEnv: AdminEnv = env;
+  const missing = configurationMissing(adminEnv);
+  if (missing.length) return Response.json({ error: 'ADMIN_CONFIGURATION_REQUIRED', message: 'The protected dashboard data connection is not configured.', missing }, { status: 503 });
+  let viewer: AccessClaims;
+  try { viewer = await authenticateAdmin(request, adminEnv); }
+  catch { return Response.json({ error: 'UNAUTHORIZED', message: 'Cloudflare Access authentication is required.' }, { status: 401 }); }
+  if (!campaignId || campaignId.length > 200) return Response.json({ error: 'INVALID_CAMPAIGN', message: 'The campaign identifier is invalid.' }, { status: 400 });
+  try {
+    const result = await queryJson(adminEnv, campaignFinalQuery(adminEnv.BQ_PROJECT_ID, adminEnv.BQ_DATASET), [stringParameter('campaign_id', campaignId)]) as {
+      campaign_name?: string; final_rows?: Array<Record<string, unknown>> };
+    if (!result.campaign_name) return Response.json({ error: 'CAMPAIGN_NOT_FOUND', message: 'That campaign was not found.' }, { status: 404 });
+    const columns: Array<[string, string]> = [
+      ['Practice', 'practice_name'], ['Website', 'website_domain'], ['Shares Website With', 'shares_website_with'],
+      ['Article Published', 'article_type'], ['Doctor', 'doctor'], ['Topic', 'topic'], ['Final Status', 'final_status'],
+      ['Next Step', 'next_step'], ['WordPress Link', 'wordpress_link'], ['Live Website Link', 'live_link'],
+      ['Marked Published On', 'marked_published_on'], ['Other Articles for This Website', 'other_articles'],
+    ];
+    const lines = [
+      columns.map(([label]) => csvCell(label)).join(','),
+      ...(result.final_rows ?? []).map((row) => columns.map(([, key]) => csvCell(row[key])).join(',')),
+    ];
+    const filenameId = campaignId.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || 'campaign';
+    return new Response(`﻿${lines.join('\r\n')}`, {
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="aac-campaign-final-${filenameId}.csv"`,
+        'Cache-Control': 'private, no-store',
+      },
+    });
+  } catch (error) {
+    console.error(JSON.stringify({ event: 'admin_campaign_final_export_failed', viewer: viewer.email ?? viewer.sub ?? 'unknown', campaignId, error: error instanceof Error ? error.message : String(error) }));
+    return unavailable(error);
+  }
+}
+
 // Practice articles: one practice-voice article per campaign topic (no byline or doctor bio), written by workflow 27
 // from the doctors' articles, for practices whose doctors did not record an interview. Read-only: returns the latest
 // article (or failed attempt) per topic and the practices still without an interview, each assigned one topic in turn
 // so the same article appears on as few websites as possible.
+// Locations that share a website (and so a blog page) count as one practice: matched by their website domain without
+// the scheme, "www." or path. A practice with no website stands alone.
+function siteKeySql(alias: string): string {
+  return `COALESCE(NULLIF(REGEXP_EXTRACT(LOWER(TRIM(${alias}.website_domain)), r'^(?:https?://)?(?:www\\.)?([^/?#:]+)'), ''), ${alias}.practice_id)`;
+}
+
+function wordpressReadySql(alias: string): string {
+  return `(${alias}.active = TRUE AND UPPER(COALESCE(${alias}.publisher_type, '')) = 'WORDPRESS'
+      AND NULLIF(TRIM(${alias}.website_domain), '') IS NOT NULL
+      AND NULLIF(TRIM(JSON_VALUE(SAFE.PARSE_JSON(${alias}.publisher_config_reference), '$.wordpress_base_url')), '') IS NOT NULL
+      AND NULLIF(TRIM(JSON_VALUE(SAFE.PARSE_JSON(${alias}.publisher_config_reference), '$.credential_name')), '') IS NOT NULL
+      AND UPPER(COALESCE(JSON_VALUE(SAFE.PARSE_JSON(${alias}.publisher_config_reference), '$.mapping_status'), '')) = 'VERIFIED')`;
+}
+
+// Practice article sends for a campaign, one row per practice website: when it was sent (approved), when it reached
+// WordPress, and when the team marked it published. Shared by the Practice articles panel and the final CSV.
+function practiceArticleSendsSql(table: (name: string) => string): string {
+  return `practice_sends AS (
+  SELECT s.entity_id, JSON_VALUE(s.payload, '$.topic_id') AS topic_id, JSON_VALUE(s.payload, '$.practice_id') AS practice_id,
+    JSON_VALUE(s.payload, '$.site_key') AS site_key, s.event_timestamp AS requested_at,
+    pub.published_url, pub.published_at, live.live_at
+  FROM ${table('workflow_events')} s
+  LEFT JOIN (
+    SELECT entity_id, JSON_VALUE(payload, '$.published_url') AS published_url, event_timestamp AS published_at
+    FROM ${table('workflow_events')} WHERE entity_type = 'practice_article' AND event_type = 'practice_article.published'
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_timestamp DESC) = 1
+  ) pub ON pub.entity_id = s.entity_id
+  LEFT JOIN (
+    SELECT entity_id, MAX(event_timestamp) AS live_at FROM ${table('workflow_events')}
+    WHERE entity_type = 'practice_article' AND event_type = 'practice_article.marked_live' GROUP BY entity_id
+  ) live ON live.entity_id = s.entity_id
+  WHERE s.entity_type = 'practice_article' AND s.event_type = 'practice_article.send_requested'
+    AND JSON_VALUE(s.payload, '$.campaign_id') = @campaign_id
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY s.entity_id ORDER BY s.event_timestamp DESC) = 1
+)`;
+}
+
 function practiceArticlesQuery(project: string, dataset: string): string {
   const table = tableFactory(project, dataset);
   return `
@@ -670,41 +869,76 @@ WITH topics AS (
   WHERE entity_type = 'campaign_topic' AND STARTS_WITH(entity_id, CONCAT(@campaign_id, ':'))
     AND event_type IN ('practice_article.generated', 'practice_article.failed')
   QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id, event_type ORDER BY event_timestamp DESC) = 1
+), approvals AS (
+  SELECT entity_id, MAX(event_timestamp) AS approved_at FROM ${table('workflow_events')}
+  WHERE entity_type = 'campaign_topic' AND STARTS_WITH(entity_id, CONCAT(@campaign_id, ':')) AND event_type = 'practice_article.approved'
+  GROUP BY entity_id
 ), campaign_practices AS (
-  SELECT DISTINCT p.practice_id, p.practice_name, p.website_domain
+  SELECT DISTINCT p.practice_id, p.practice_name, p.website_domain, ${siteKeySql('p')} AS site_key,
+    ${wordpressReadySql('p')} AS publishing_ready
   FROM ${table('campaign_doctors')} cd
   JOIN ${table('doctors')} d ON d.doctor_id = cd.doctor_id
   JOIN ${table('practices')} p ON p.practice_id = d.practice_id
   WHERE cd.campaign_id = @campaign_id AND p.practice_id != 'practice_test_001' AND COALESCE(p.active, TRUE)
 ), participating AS (
-  -- A practice takes part when any of its doctors completed an interview of 300+ words in this campaign.
-  SELECT DISTINCT pd.practice_id
+  -- A website takes part when a doctor at any of its locations completed an interview of 300+ words in this campaign.
+  SELECT DISTINCT ${siteKeySql('pp')} AS site_key
   FROM ${table('interviews')} pi
   JOIN ${table('doctors')} pd ON pd.doctor_id = pi.doctor_id
+  JOIN ${table('practices')} pp ON pp.practice_id = pd.practice_id
   LEFT JOIN ${table('articles')} pa ON pa.interview_id = pi.interview_id
-  WHERE pi.campaign_id = @campaign_id AND pd.practice_id IS NOT NULL AND pi.completed_at IS NOT NULL
+  WHERE pi.campaign_id = @campaign_id AND pi.completed_at IS NOT NULL
     AND ARRAY_LENGTH(REGEXP_EXTRACT_ALL(TRIM(COALESCE(pi.transcript, '')), r'\\S+')) >= 300
     AND COALESCE(pa.status, '') != 'DO_NOT_USE'
-)
+), ${practiceArticleSendsSql(table)}
 SELECT TO_JSON_STRING(STRUCT(
   (SELECT campaign_name FROM ${table('campaigns')} WHERE campaign_id = @campaign_id LIMIT 1) AS campaign_name,
   (SELECT MAX(event_timestamp) FROM ${table('workflow_events')}
     WHERE entity_type = 'campaign' AND entity_id = @campaign_id AND event_type = 'practice_articles.requested') AS requested_at,
   ARRAY(SELECT AS STRUCT t.topic_id, t.topic_title, t.topic_sort_order, t.featured_image_source_url, t.featured_image_alt_text,
       t.wordpress_slug, g.event_timestamp AS generated_at, TO_JSON_STRING(g.payload) AS generated_payload,
-      f.event_timestamp AS failed_at, JSON_VALUE(f.payload, '$.error') AS failed_reason
+      f.event_timestamp AS failed_at, JSON_VALUE(f.payload, '$.error') AS failed_reason, ap.approved_at
     FROM topics t
+    LEFT JOIN approvals ap ON ap.entity_id = CONCAT(@campaign_id, ':', t.topic_id)
     LEFT JOIN latest_results g ON g.entity_id = CONCAT(@campaign_id, ':', t.topic_id) AND g.event_type = 'practice_article.generated'
     LEFT JOIN latest_results f ON f.entity_id = CONCAT(@campaign_id, ':', t.topic_id) AND f.event_type = 'practice_article.failed'
     ORDER BY t.topic_sort_order) AS topics,
-  ARRAY(SELECT AS STRUCT practice_id, practice_name, website_domain FROM campaign_practices
-    WHERE practice_id NOT IN (SELECT practice_id FROM participating) ORDER BY practice_name) AS practices
+  ARRAY(SELECT AS STRUCT practice_id, practice_name, website_domain, site_key, publishing_ready FROM campaign_practices
+    WHERE site_key NOT IN (SELECT site_key FROM participating) ORDER BY practice_name, practice_id) AS practices,
+  ARRAY(SELECT AS STRUCT topic_id, practice_id, site_key, requested_at, published_url, published_at, live_at FROM practice_sends) AS sends
 )) AS payload;`;
 }
 
 type PracticeArticleTopicRow = { topic_id: string; topic_title: string; topic_sort_order?: number | string; featured_image_source_url?: string | null;
   featured_image_alt_text?: string | null; wordpress_slug?: string | null; generated_at?: string | null; generated_payload?: string | null;
-  failed_at?: string | null; failed_reason?: string | null };
+  failed_at?: string | null; failed_reason?: string | null; approved_at?: string | null };
+type PracticeRow = { practice_id: string; practice_name: string | null; website_domain: string | null; site_key: string; publishing_ready: boolean };
+type PracticeSendRow = { topic_id: string; practice_id: string; site_key: string; requested_at: string; published_url?: string | null;
+  published_at?: string | null; live_at?: string | null };
+
+// Practices without a doctor interview, grouped into websites (locations sharing a website share a blog page, so they get
+// one practice article). Each website is assigned one topic in turn (alphabetically), unless an article was already sent
+// there, which keeps its topic. The article is sent to the location that was sent it before, else the first location
+// with a verified WordPress setup.
+function practiceArticleSites(practices: PracticeRow[], sends: PracticeSendRow[], topicIds: string[]) {
+  const groups = new Map<string, PracticeRow[]>();
+  for (const practice of practices) groups.set(practice.site_key, [...(groups.get(practice.site_key) ?? []), practice]);
+  return [...groups.values()].map((locations, index) => {
+    const send = sends.filter((entry) => entry.site_key === locations[0].site_key)
+      .sort((a, b) => String(b.requested_at).localeCompare(String(a.requested_at)))[0] ?? null;
+    const target = locations.find((location) => location.practice_id === send?.practice_id)
+      ?? locations.find((location) => location.publishing_ready) ?? locations[0];
+    return {
+      site_key: locations[0].site_key,
+      website_domain: target.website_domain,
+      practice_names: locations.map((location) => location.practice_name ?? location.practice_id),
+      practice_id: send?.practice_id ?? target.practice_id,
+      publishing_ready: Boolean(send) || target.publishing_ready,
+      topic_id: send?.topic_id ?? (topicIds.length ? topicIds[index % topicIds.length] : null),
+      sent: send ? { requested_at: send.requested_at, published_url: send.published_url ?? null, published_at: send.published_at ?? null, live_at: send.live_at ?? null } : null,
+    };
+  });
+}
 
 export async function handleAdminPracticeArticles(request: Request, env: Env, campaignId: string): Promise<Response> {
   const adminEnv: AdminEnv = env;
@@ -717,7 +951,7 @@ export async function handleAdminPracticeArticles(request: Request, env: Env, ca
   try {
     const result = await queryJson(adminEnv, practiceArticlesQuery(adminEnv.BQ_PROJECT_ID, adminEnv.BQ_DATASET), [stringParameter('campaign_id', campaignId)]) as {
       campaign_name?: string; requested_at?: string | null; topics?: PracticeArticleTopicRow[];
-      practices?: Array<{ practice_id: string; practice_name: string | null; website_domain: string | null }> };
+      practices?: PracticeRow[]; sends?: PracticeSendRow[] };
     if (!result.campaign_name) return Response.json({ error: 'CAMPAIGN_NOT_FOUND', message: 'That campaign was not found.' }, { status: 404 });
     const topics = (result.topics ?? []).map((topic) => {
       let article: Record<string, unknown> | null = null;
@@ -736,15 +970,13 @@ export async function handleAdminPracticeArticles(request: Request, env: Env, ca
         metadata: article && article.metadata && typeof article.metadata === 'object' ? article.metadata : {},
         failed_at: failedIsNewer ? topic.failed_at : null,
         failed_reason: failedIsNewer ? topic.failed_reason ?? 'The article could not be written.' : null,
+        approved_at: topic.approved_at ?? null,
       };
     });
-    // Each practice without an interview gets one topic in turn (alphabetical by practice), spreading every article
+    // Each website without an interview gets one topic in turn (alphabetical by practice), spreading every article
     // across as few websites as possible.
-    const practices = (result.practices ?? []).map((practice, index) => ({
-      ...practice,
-      topic_id: topics.length ? topics[index % topics.length].topic_id : null,
-    }));
-    return Response.json({ campaign_id: campaignId, campaign_name: result.campaign_name, requested_at: result.requested_at ?? null, topics, practices },
+    const sites = practiceArticleSites(result.practices ?? [], result.sends ?? [], topics.map((topic) => topic.topic_id));
+    return Response.json({ campaign_id: campaignId, campaign_name: result.campaign_name, requested_at: result.requested_at ?? null, topics, sites },
       { headers: { 'Cache-Control': 'private, no-store' } });
   } catch (error) {
     console.error(JSON.stringify({ event: 'admin_practice_articles_failed', viewer: viewer.email ?? viewer.sub ?? 'unknown', campaignId, error: error instanceof Error ? error.message : String(error) }));

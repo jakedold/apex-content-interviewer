@@ -62,6 +62,8 @@ type WorkItem = {
   doctor_name: string;
   credentials: string | null;
   practice_name: string | null;
+  // Website domain (locations that share a website share a blog page, so they count as one practice).
+  site_key?: string | null;
   article_id: string;
   topic_title: string;
   status: string;
@@ -467,12 +469,13 @@ function filteredQueue(): WorkItem[] {
   return items;
 }
 
-// How many articles a practice has in one campaign (leaving out archived ones), so doctors at the same practice
-// competing for the month are easy to spot.
+// How many articles a practice's website has in one campaign (leaving out archived ones), so doctors at the same
+// practice, or at locations sharing its website and blog page, competing for the month are easy to spot.
 function practiceArticleCount(item: WorkItem): number {
-  if (!item.practice_name) return 0;
+  const key = (entry: WorkItem) => entry.site_key || entry.practice_name || '';
+  if (!key(item)) return 0;
   return (adminData?.overview.work_queue ?? []).filter((other) => other.campaign_id === item.campaign_id
-    && other.practice_name === item.practice_name && !other.archived && Boolean(other.article_id)).length;
+    && key(other) === key(item) && !other.archived && Boolean(other.article_id)).length;
 }
 
 type QueueStep = 'generate_article' | 'approve_for_doctor' | 'approve_for_marketing' | 'mark_live_on_website';
@@ -522,7 +525,7 @@ function practiceShareFlag(item: WorkItem): string {
   if (item.archived || !item.article_id) return '';
   const count = practiceArticleCount(item);
   if (count < 2) return '';
-  return `<span class="admin-flag admin-flag-muted" title="This practice has ${count} articles in this campaign. Consider holding the extra ones for a future month so they don\'t compete.">${count} articles at this practice this campaign</span>`;
+  return `<span class="admin-flag admin-flag-muted" title="This practice's website (shared by any locations with the same website) has ${count} articles in this campaign. Consider holding the extra ones for a future month so they don\'t compete.">${count} articles on this practice's website this campaign</span>`;
 }
 
 function autoApprovalFlag(item: { marketing_auto_approved?: boolean; doctor_auto_approved?: boolean }): string {
@@ -769,6 +772,7 @@ function campaignCard(campaign: Campaign): string {
         <h3>${escapeHtml(campaign.campaign_name)}</h3>
         <div class="admin-campaign-actions">
           <button class="admin-text-button" type="button" data-export-campaign="${escapeHtml(campaign.campaign_id)}">Download status CSV</button>
+          ${campaign.preview_only ? '' : `<button class="admin-text-button" type="button" data-export-campaign="${escapeHtml(campaign.campaign_id)}" data-export-kind="final" title="One row per practice: the article published for its website this month (doctor or practice article), its final status, and its links">Download final CSV</button>`}
           <button class="admin-text-button" type="button" data-duplicate-campaign="${escapeHtml(campaign.campaign_id)}">Duplicate</button>
           ${!archived && canAct('change_campaign_deadline') ? `<button class="admin-text-button" type="button" data-change-deadline="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}" data-current-deadline="${escapeHtml(String(campaign.interview_deadline ?? '').slice(0, 10))}">Change deadline</button>` : ''}
           ${!archived && canAct('export_interview_links') ? `<button class="admin-text-button" type="button" data-export-links="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}">Export interview links</button>` : ''}
@@ -864,13 +868,17 @@ function attachCampaignCardActions(): void {
 }
 
 // Practice articles: one practice-voice article per campaign topic (no byline or doctor bio), written in the background
-// (workflow 27) from the doctors' articles, for practices whose doctors did not record an interview. The marketing team
-// downloads each article and the practice list, then posts them; nothing is published or emailed from here.
+// (workflow 27) from the doctors' articles, for practice websites with no doctor interview. Once approved, each article
+// is sent to WordPress (workflow 28) for the websites assigned its topic, and waits there to be pushed live, like doctor
+// articles. Locations that share a website (and so a blog page) get one article.
 type PracticeArticleTopic = { topic_id: string; topic_title: string; featured_image_source_url: string; featured_image_alt_text: string;
   wordpress_slug: string; generated_at: string | null; source_count: number; article_html: string; review_document_markdown: string;
-  metadata: Record<string, unknown>; failed_at: string | null; failed_reason: string | null };
+  metadata: Record<string, unknown>; failed_at: string | null; failed_reason: string | null; approved_at: string | null };
+type PracticeArticleSite = { site_key: string; website_domain: string | null; practice_names: string[]; practice_id: string;
+  publishing_ready: boolean; topic_id: string | null;
+  sent: { requested_at: string; published_url: string | null; published_at: string | null; live_at: string | null } | null };
 type PracticeArticlesData = { campaign_id: string; campaign_name: string; requested_at: string | null; topics: PracticeArticleTopic[];
-  practices: Array<{ practice_id: string; practice_name: string | null; website_domain: string | null; topic_id: string | null }> };
+  sites: PracticeArticleSite[] };
 const practiceArticles = new Map<string, PracticeArticlesData>();
 
 function practicePanel(campaignId: string): HTMLElement | null {
@@ -917,28 +925,81 @@ function practiceTopicStatus(topic: PracticeArticleTopic, requestedAt: string | 
   return 'Not written yet';
 }
 
+// Where a practice website's article stands: not sent, on its way to WordPress, waiting on WordPress, or published.
+type PracticeSiteStage = 'not_ready' | 'not_sent' | 'sending' | 'stuck' | 'on_wordpress' | 'published';
+function practiceSiteStage(site: PracticeArticleSite): PracticeSiteStage {
+  const sent = site.sent;
+  if (!sent) return site.publishing_ready ? 'not_sent' : 'not_ready';
+  if (sent.live_at && (!sent.published_at || sent.live_at >= sent.published_at) && (!sent.published_at || sent.published_at >= sent.requested_at)) return 'published';
+  if (sent.published_at && sent.published_at >= sent.requested_at) return 'on_wordpress';
+  return Date.now() - new Date(sent.requested_at).getTime() > 30 * 60_000 ? 'stuck' : 'sending';
+}
+
+function practiceSiteStatus(site: PracticeArticleSite): string {
+  const stage = practiceSiteStage(site);
+  if (stage === 'not_ready') return 'Can’t be sent: no verified WordPress setup for this practice';
+  if (stage === 'not_sent') return 'Not sent yet';
+  if (stage === 'sending') return 'Sending to WordPress…';
+  if (stage === 'stuck') return `Sent ${formatDate(site.sent?.requested_at ?? null, true)} but not on WordPress yet: check workflow 28 in n8n`;
+  if (stage === 'on_wordpress') return 'On WordPress: push live, then mark published';
+  return `Published ${formatDate(site.sent?.live_at ?? null)}`;
+}
+
+// The websites assigned a topic that "Approve and send" would send to: not sent yet, sent an older version of the
+// article, or sent over 30 minutes ago without reaching WordPress (sending again updates the same WordPress post).
+function practiceSendTargets(data: PracticeArticlesData, topic: PracticeArticleTopic): PracticeArticleSite[] {
+  if (!topic.generated_at) return [];
+  return data.sites.filter((site) => site.topic_id === topic.topic_id && site.publishing_ready
+    && (!site.sent || site.sent.requested_at < topic.generated_at! || practiceSiteStage(site) === 'stuck'));
+}
+
 function renderPracticeArticles(campaignId: string, note = ''): void {
   const panel = practicePanel(campaignId);
   const data = practiceArticles.get(campaignId);
   if (!panel || !data) return;
-  const counts = new Map<string, number>();
-  for (const practice of data.practices) if (practice.topic_id) counts.set(practice.topic_id, (counts.get(practice.topic_id) ?? 0) + 1);
+  const topics = new Map(data.topics.map((topic) => [topic.topic_id, topic]));
   const anyWritten = data.topics.some((topic) => topic.generated_at);
   const canWrite = canAct('create_practice_articles');
+  const canSend = canAct('send_practice_article');
+  const canMarkLive = canAct('mark_practice_article_live');
+  const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
   panel.innerHTML = `
     <h4>Practice articles</h4>
-    <p class="admin-practice-note">One article per topic, written in the practice's voice with no byline or doctor bio, from this month's doctor articles on that topic. They are for the <strong>${data.practices.length}</strong> practice${data.practices.length === 1 ? '' : 's'} with no completed interview, and each practice is assigned one topic in turn, so each article appears on as few websites as possible. Write them after the interview deadline. Nothing is published or emailed from here.</p>
+    <p class="admin-practice-note">One article per topic, written in the practice's voice with no byline or doctor bio, from this month's doctor articles on that topic. They are for the <strong>${plural(data.sites.length, 'practice website')}</strong> with no completed doctor interview (locations that share a website count once), and each website is assigned one topic in turn, so each article appears on as few websites as possible. Write them after the interview deadline, review each one, then <b>Approve and send to WordPress</b>: it waits there to be pushed live through Headless Hostman, like doctor articles. Nothing is emailed.</p>
     <ul class="admin-practice-topics">
-      ${data.topics.map((topic) => `
+      ${data.topics.map((topic) => {
+        const assigned = data.sites.filter((site) => site.topic_id === topic.topic_id);
+        const targets = practiceSendTargets(data, topic);
+        const resend = targets.some((site) => site.sent);
+        const onWordPress = assigned.filter((site) => ['on_wordpress', 'published'].includes(practiceSiteStage(site))).length;
+        return `
         <li>
           <div><strong>${escapeHtml(topic.topic_title)}</strong><span>${practiceTopicStatus(topic, data.requested_at)}</span>
-            <small>Assigned to ${counts.get(topic.topic_id) ?? 0} practice${(counts.get(topic.topic_id) ?? 0) === 1 ? '' : 's'}</small></div>
-          ${topic.generated_at ? `<button class="admin-text-button" type="button" data-practice-download="${escapeHtml(topic.topic_id)}">Download article</button>` : ''}
-        </li>`).join('')}
+            <small>Assigned to ${plural(assigned.length, 'website')}${onWordPress ? ` · ${onWordPress} on WordPress` : ''}</small></div>
+          <div class="admin-practice-topic-actions">
+            ${topic.generated_at ? `<button class="admin-text-button" type="button" data-practice-download="${escapeHtml(topic.topic_id)}">Download article</button>` : ''}
+            ${canSend && targets.length ? `<button class="admin-secondary-button" type="button" data-practice-send="${escapeHtml(topic.topic_id)}">${resend ? 'Send the updated article' : 'Approve and send'} to WordPress (${plural(targets.length, 'website')})</button>` : ''}
+          </div>
+        </li>`;
+      }).join('')}
     </ul>
+    ${data.sites.length ? `
+    <table class="admin-practice-sites">
+      <thead><tr><th>Website</th><th>Topic</th><th>Status</th><th></th></tr></thead>
+      <tbody>${data.sites.map((site) => {
+        const stage = practiceSiteStage(site);
+        const link = site.sent?.published_url;
+        return `<tr>
+          <td><strong>${escapeHtml(site.practice_names.join(' · '))}</strong><small>${escapeHtml(site.website_domain || 'No website')}</small></td>
+          <td>${escapeHtml(topics.get(site.topic_id ?? '')?.topic_title ?? '—')}</td>
+          <td>${escapeHtml(practiceSiteStatus(site))}${link ? ` · <a href="${escapeHtml(link)}" target="_blank" rel="noopener">View on WordPress</a>` : ''}</td>
+          <td>${canMarkLive && stage === 'on_wordpress' ? `<button class="admin-text-button" type="button" data-practice-live="${escapeHtml(site.practice_id)}" data-topic-id="${escapeHtml(site.topic_id ?? '')}">Mark published</button>` : ''}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>` : ''}
     <div class="admin-practice-actions">
       ${canWrite ? `<button class="admin-secondary-button" type="button" data-practice-write>${anyWritten ? 'Write the articles again' : 'Write practice articles'}</button>` : ''}
-      <button class="admin-text-button" type="button" data-practice-list ${data.practices.length ? '' : 'disabled'}>Download practice list (CSV)</button>
+      <button class="admin-text-button" type="button" data-practice-list ${data.sites.length ? '' : 'disabled'}>Download practice list (CSV)</button>
       <button class="admin-text-button" type="button" data-practice-refresh>Refresh</button>
     </div>
     <p class="admin-practice-note" role="status">${escapeHtml(note)}</p>`;
@@ -947,6 +1008,43 @@ function renderPracticeArticles(campaignId: string, note = ''): void {
   panel.querySelector<HTMLButtonElement>('[data-practice-refresh]')?.addEventListener('click', () => void loadPracticeArticles(campaignId));
   for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-practice-download]')) {
     button.addEventListener('click', () => downloadPracticeArticle(campaignId, button.dataset.practiceDownload ?? ''));
+  }
+  for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-practice-send]')) {
+    button.addEventListener('click', () => void sendPracticeArticle(campaignId, button.dataset.practiceSend ?? '', button));
+  }
+  for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-practice-live]')) {
+    button.addEventListener('click', () => void markPracticeArticleLive(campaignId, button.dataset.topicId ?? '', button.dataset.practiceLive ?? '', button));
+  }
+}
+
+async function sendPracticeArticle(campaignId: string, topicId: string, button: HTMLButtonElement): Promise<void> {
+  const data = practiceArticles.get(campaignId);
+  const topic = data?.topics.find((entry) => entry.topic_id === topicId);
+  if (!data || !topic) return;
+  const targets = practiceSendTargets(data, topic);
+  if (!targets.length) return;
+  const names = targets.map((site) => `• ${site.practice_names.join(' · ')}${site.sent ? ' (sends again; updates any post already there)' : ''}`).join('\n');
+  const confirmed = window.confirm(`Approve "${String(topic.metadata.h1 || topic.topic_title)}" and send it to WordPress for ${targets.length} website${targets.length === 1 ? '' : 's'}?\n\n${names}\n\nIt has no byline or doctor bio. Each post waits on WordPress until it is pushed live through Headless Hostman. Nothing is emailed.`);
+  if (!confirmed) return;
+  button.disabled = true;
+  try {
+    await postAdminCommand({ action: 'send_practice_article', campaign_id: campaignId, topic_id: topicId, practice_ids: targets.map((site) => site.practice_id) });
+    await loadPracticeArticles(campaignId, 'Sending to WordPress. Each website takes about a minute; refresh to check.');
+  } catch (error) {
+    button.disabled = false;
+    renderPracticeArticles(campaignId, friendlyCommandError(error));
+  }
+}
+
+async function markPracticeArticleLive(campaignId: string, topicId: string, practiceId: string, button: HTMLButtonElement): Promise<void> {
+  if (!window.confirm('Mark this practice article as published? Do this after it has been pushed live through Headless Hostman.')) return;
+  button.disabled = true;
+  try {
+    await postAdminCommand({ action: 'mark_practice_article_live', campaign_id: campaignId, topic_id: topicId, practice_id: practiceId });
+    await loadPracticeArticles(campaignId, 'Marked as published.');
+  } catch (error) {
+    button.disabled = false;
+    renderPracticeArticles(campaignId, friendlyCommandError(error));
   }
 }
 
@@ -990,7 +1088,7 @@ function downloadPracticeArticle(campaignId: string, topicId: string): void {
   const topic = data?.topics.find((entry) => entry.topic_id === topicId);
   if (!data || !topic || !topic.article_html) return;
   const field = (label: string, value: unknown) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value ?? '') || '—')}</dd>`;
-  const practices = data.practices.filter((practice) => practice.topic_id === topicId).map((practice) => practice.practice_name ?? practice.practice_id);
+  const practices = data.sites.filter((site) => site.topic_id === topicId).map((site) => site.practice_names.join(' · '));
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(String(topic.metadata.h1 ?? topic.topic_title))}</title>
 <style>body{font-family:system-ui,sans-serif;max-width:860px;margin:32px auto;padding:0 20px;line-height:1.55;color:#1d2a30}dt{font-weight:700;margin-top:10px}dd{margin:2px 0 0}textarea{width:100%;height:280px;font:12px/1.4 monospace}.box{border:1px solid #d5dee3;border-radius:8px;padding:6px 24px 20px;margin-top:12px}pre{white-space:pre-wrap;background:#f5f7f8;padding:16px;border-radius:8px}</style>
@@ -1014,13 +1112,14 @@ function downloadPracticeList(campaignId: string): void {
   const data = practiceArticles.get(campaignId);
   if (!data) return;
   const topics = new Map(data.topics.map((topic) => [topic.topic_id, topic]));
-  const header = ['Practice', 'Website', 'Assigned topic', 'Article status', 'Article title (H1)', 'SEO title', 'Slug', 'Meta description', 'Focus keyphrase', 'Featured image', 'Featured image alt text'];
+  const header = ['Practice', 'Website', 'Assigned topic', 'Article status', 'WordPress status', 'WordPress link', 'Article title (H1)', 'SEO title', 'Slug', 'Meta description', 'Focus keyphrase', 'Featured image', 'Featured image alt text'];
   const lines = [header.map(csvCell).join(',')];
-  for (const practice of data.practices) {
-    const topic = practice.topic_id ? topics.get(practice.topic_id) : undefined;
+  for (const site of data.sites) {
+    const topic = site.topic_id ? topics.get(site.topic_id) : undefined;
     lines.push([
-      practice.practice_name ?? practice.practice_id, practice.website_domain ?? '', topic?.topic_title ?? '',
-      topic?.generated_at ? 'Ready' : 'Not written yet', topic?.metadata.h1 ?? '', topic?.metadata.seo_title ?? '',
+      site.practice_names.join('; '), site.website_domain ?? '', topic?.topic_title ?? '',
+      topic?.generated_at ? 'Ready' : 'Not written yet', practiceSiteStatus(site), site.sent?.published_url ?? '',
+      topic?.metadata.h1 ?? '', topic?.metadata.seo_title ?? '',
       topic ? practiceSlug(topic) : '', topic?.metadata.meta_description ?? '', topic?.metadata.focus_keyphrase ?? '',
       topic?.featured_image_source_url ?? '', topic?.featured_image_alt_text ?? '',
     ].map(csvCell).join(','));
@@ -1123,15 +1222,18 @@ async function exportInterviewLinks(button: HTMLButtonElement): Promise<void> {
 async function downloadCampaignStatusCsv(button: HTMLButtonElement): Promise<void> {
   const campaignId = button.dataset.exportCampaign ?? '';
   if (!campaignId) return;
+  // "final": one row per practice with the article published for its website this month; otherwise the status roster.
+  const final = button.dataset.exportKind === 'final';
+  const label = final ? 'Final campaign CSV' : 'Campaign status CSV';
   const originalText = button.textContent || 'Download status CSV';
   button.disabled = true;
   button.textContent = 'Preparing CSV…';
   setCampaignMessage('');
   try {
-    const response = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/status.csv`, { headers: { Accept: 'text/csv' } });
+    const response = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/${final ? 'final' : 'status'}.csv`, { headers: { Accept: 'text/csv' } });
     if (!response.ok) {
       const raw = await response.text();
-      let message = 'The campaign status CSV could not be downloaded.';
+      let message = `The ${label.toLowerCase()} could not be downloaded.`;
       try {
         const body = JSON.parse(raw) as ApiError;
         message = body.message || message;
@@ -1144,14 +1246,14 @@ async function downloadCampaignStatusCsv(button: HTMLButtonElement): Promise<voi
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = objectUrl;
-    link.download = `aac-campaign-status-${campaignId.replace(/[^A-Za-z0-9_-]/g, '_')}.csv`;
+    link.download = `aac-campaign-${final ? 'final' : 'status'}-${campaignId.replace(/[^A-Za-z0-9_-]/g, '_')}.csv`;
     document.body.appendChild(link);
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    setCampaignMessage('Campaign status CSV downloaded.');
+    setCampaignMessage(`${label} downloaded.`);
   } catch (error) {
-    setCampaignMessage(error instanceof Error ? error.message : 'The campaign status CSV could not be downloaded.');
+    setCampaignMessage(error instanceof Error ? error.message : `The ${label.toLowerCase()} could not be downloaded.`);
   } finally {
     button.disabled = false;
     button.textContent = originalText;

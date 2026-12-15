@@ -14,7 +14,7 @@ test('campaign CSV is a read-only GET endpoint behind the admin handler', () => 
   assert.match(admin, /export async function handleAdminCampaignStatusCsv/);
   assert.match(admin, /Content-Disposition/);
   assert.ok(admin.includes("if (/^[=+\\-@\\t\\r]/.test(text))"));
-  assert.match(client, /\/status\.csv/);
+  assert.match(client, /\$\{final \? 'final' : 'status'\}\.csv/);
 });
 
 test('campaign CSV query avoids the reserved BigQuery keyword ROWS as an alias', () => {
@@ -599,7 +599,9 @@ test('one article per practice per campaign: a later doctor\'s interview is held
   const w6 = JSON.parse(read('n8n/06-generate-article.json'));
   const n6 = (name) => w6.nodes.find((entry) => entry.name === name);
   const load = n6('Load Next Completed Interview').parameters;
-  assert.match(load.sqlQuery, /QUALIFY ROW_NUMBER\(\) OVER \(PARTITION BY i2\.campaign_id, d2\.practice_id ORDER BY i2\.completed_at, i2\.interview_id\) = 1/);
+  // Locations that share a website (and so a blog page) count as one practice.
+  assert.match(load.sqlQuery, /QUALIFY ROW_NUMBER\(\) OVER \(PARTITION BY i2\.campaign_id, COALESCE\(NULLIF\(REGEXP_EXTRACT\(LOWER\(TRIM\(p2\.website_domain\)\)[^\n]*ORDER BY i2\.completed_at, i2\.interview_id\) = 1/);
+  assert.match(load.sqlQuery, /first_done\.site_key = COALESCE\(NULLIF\(REGEXP_EXTRACT\(LOWER\(TRIM\(p\.website_domain\)\)/);
   assert.match(load.sqlQuery, /first_done\.doctor_id != i\.doctor_id/);
   assert.match(load.sqlQuery, /@allow_practice_duplicate = 'true' OR p\.practice_id = 'practice_test_001'/, 'the shared test practice is exempt');
   assert.ok(load.options.queryParameters.namedParameters.some((param) => param.name === 'allow_practice_duplicate'));
@@ -777,7 +779,7 @@ test('interview links can be exported for doctors still to interview, without se
   const sql = router.nodes.find((node) => node.name === 'Create Links for Export').parameters.sqlQuery;
   assert.match(sql, /interview deadline has passed/);
   assert.match(sql, /r'\\S\+'\)\) >= 300\)/, 'doctors with a 300+ word interview are left out');
-  assert.match(sql, /d\.practice_id = 'practice_test_001' OR d\.practice_id NOT IN/, 'practices already covered are left out');
+  assert.match(sql, /d\.practice_id = 'practice_test_001' OR COALESCE\(COALESCE\(NULLIF\(REGEXP_EXTRACT\(LOWER\(TRIM\(p\.website_domain\)\)[\s\S]*?NOT IN/, 'practices (and locations sharing their website) already covered are left out');
   assert.match(sql, /'work_item\.archived'/, 'archived rows are left out');
   assert.match(sql, /INSERT INTO `[^`]+\.interview_links`/);
   assert.doesNotMatch(sql, /SET status = 'SUPERSEDED'/, 'earlier links keep working');
@@ -826,7 +828,7 @@ test('articles can be held for a future month and released, through the audited 
   assert.match(client, /data-bulk-action="hold"/);
   assert.match(client, /data-bulk-action="release"/);
   assert.match(client, /id="admin-hold-form"/);
-  assert.match(client, /articles at this practice this campaign/);
+  assert.match(client, /articles on this practice's website this campaign/);
 
   const source = router.nodes.find((node) => node.name === 'Validate and Normalize Command').parameters.jsCode;
   const run = (body) => new Function('$json', source)({ body: { actor_email: 'admin@apexdp.com', idempotency_key: 'abcdefghijklmnop1234', campaign_id: 'campaign_1', doctor_id: 'doctor_1', ...body } });

@@ -196,7 +196,7 @@ test('several articles can be moved to their next step at once, one audited comm
   assert.match(client, /if \(item\.archived\) step = null;/);
   assert.match(client, /item\.status === 'DOCTOR_REVIEW_PENDING'\) step = 'approve_for_doctor'/);
   assert.match(client, /\(DOCTOR_APPROVED\|DOCTOR_AUTO_APPROVED\|MARKETING_REVIEW\)\$\/\.test\(item\.status\)\) step = 'approve_for_marketing'/);
-  assert.match(client, /isReadyToPush\(item\)\) step = 'mark_live_on_website'/);
+  assert.match(client, /isReadyToPush\(item\) && !isHeld\(item\)\) step = 'mark_live_on_website'/);
   assert.match(client, /data-item-select=/);
   assert.match(client, /id="admin-item-select-all"/);
   assert.match(client, /data-bulk-action="next" data-label="Move to next step"/);
@@ -265,7 +265,7 @@ test('the work queue has a filter for every stage, defaults to active items, and
   assert.deepEqual(keys, ['Active', 'Awaiting interview', 'Doctor review', 'Marketing review', 'On hold', 'Ready to push', 'Auto-approved', 'Published', 'Needs attention', 'Archived', 'All']);
   assert.match(client, /let queueFilter = 'active';/);
   // Active leaves out doctors who have not responded yet and finished (published) items.
-  assert.match(filters, /\['active', 'Active', \(item\) => !item\.archived && !\['invited', 'published', 'on_hold'\]\.includes\(queueStage\(item\)\)\]/);
+  assert.match(filters, /\['active', 'Active', \(item\) => !item\.archived && !isHeld\(item\) && !\['invited', 'published', 'on_hold'\]\.includes\(queueStage\(item\)\)\]/);
   assert.match(client, /const QUEUE_PAGE_SIZE = 50;/);
   assert.match(client, /id="admin-queue-campaign"/);
   assert.match(admin, /LIMIT 1500\) AS work_queue/);
@@ -811,4 +811,48 @@ test('a campaign deadline can be changed, and every unused interview link moves 
   assert.match(admin, /'change_campaign_deadline'/);
   assert.match(client, /data-change-deadline=/);
   assert.match(client, /action: 'change_campaign_deadline'/);
+});
+
+test('articles can be held for a future month and released, through the audited command route', () => {
+  for (const action of ['hold_work_item', 'release_work_item']) assert.match(admin, new RegExp("ADMIN_ACTIONS = \\[[^\\]]*'" + action + "'"));
+  // The queue and the status CSV read the latest hold decision for each interview's work item.
+  assert.match(admin, /work_item_hold AS \([\s\S]*?event_type IN \('work_item\.held', 'work_item\.released'\)/);
+  assert.match(admin, /COALESCE\(wh\.event_type = 'work_item\.held', FALSE\) AS held/);
+  assert.match(admin, /\['On Hold for a Future Month', 'on_hold'\]/);
+  // Held items are listed under "On hold" (sorted by practice), not under Active or Ready to push.
+  assert.match(client, /\['on_hold', 'On hold', \(item\) => !item\.archived && \(queueStage\(item\) === 'on_hold' \|\| isHeld\(item\)\)\]/);
+  assert.match(client, /\['ready', 'Ready to push', \(item\) => !item\.archived && !isHeld\(item\) &&/);
+  assert.match(client, /if \(queueFilter === 'on_hold'\) \{/);
+  assert.match(client, /data-bulk-action="hold"/);
+  assert.match(client, /data-bulk-action="release"/);
+  assert.match(client, /id="admin-hold-form"/);
+  assert.match(client, /articles at this practice this campaign/);
+
+  const source = router.nodes.find((node) => node.name === 'Validate and Normalize Command').parameters.jsCode;
+  const run = (body) => new Function('$json', source)({ body: { actor_email: 'admin@apexdp.com', idempotency_key: 'abcdefghijklmnop1234', campaign_id: 'campaign_1', doctor_id: 'doctor_1', ...body } });
+  const held = run({ action: 'hold_work_item', interview_id: 'interview_9', reason: 'Publish in February' })[0].json;
+  assert.equal(held.hold, 'true');
+  assert.equal(held.work_item_entity, 'campaign_1:doctor_1:interview_9');
+  assert.equal(held.reason, 'Publish in February');
+  assert.equal(run({ action: 'release_work_item', interview_id: 'interview_9' })[0].json.hold, 'false');
+  assert.throws(() => run({ action: 'hold_work_item' }), /Missing interview_id/);
+  assert.throws(() => run({ action: 'hold_work_item', interview_id: 'bad id!' }), /Invalid interview/);
+
+  const rules = router.nodes.find((node) => node.name === 'Route Narrow Command').parameters.rules.values;
+  for (const action of ['hold_work_item', 'release_work_item']) {
+    const index = rules.findIndex((rule) => rule.conditions.conditions[0].rightValue === action);
+    assert.ok(index >= 0, action);
+    assert.equal(router.connections['Route Narrow Command'].main[index][0].node, 'Hold or Release Work Item');
+  }
+  assert.equal(router.connections['Hold or Release Work Item'].main[0][0].node, 'Return Work Item Archive Result');
+  const node = router.nodes.find((entry) => entry.name === 'Hold or Release Work Item');
+  assert.equal(node.credentials, undefined);
+  const query = node.parameters.sqlQuery;
+  assert.match(query, /This command was already processed/);
+  assert.match(query, /This article is already on hold/);
+  assert.match(query, /IF\(@hold = 'true', 'work_item\.held', 'work_item\.released'\)/);
+  // A hold changes no article status, so reviews and publishing steps are not affected.
+  assert.doesNotMatch(query, /UPDATE /);
+  const names = node.parameters.options.queryParameters.namedParameters.map((parameter) => parameter.name);
+  for (const name of query.match(/@[a-z_]+/g).map((value) => value.slice(1))) assert.ok(names.includes(name), name);
 });

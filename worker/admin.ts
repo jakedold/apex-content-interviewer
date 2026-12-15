@@ -172,6 +172,14 @@ work_item_archive AS (
   WHERE entity_type = 'work_item' AND event_type IN ('work_item.archived', 'work_item.restored')
   QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_timestamp DESC) = 1
 ),
+-- Latest "hold for a future month" decision per work item (campaign + doctor + interview). A hold only labels the item
+-- for the "On hold" view; reviews and other automatic steps continue, and the team does not push a held article live.
+work_item_hold AS (
+  SELECT entity_id, event_type, JSON_VALUE(payload, '$.reason') AS reason, event_timestamp
+  FROM ${table('workflow_events')}
+  WHERE entity_type = 'work_item' AND event_type IN ('work_item.held', 'work_item.released')
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_timestamp DESC) = 1
+),
 -- Articles currently live on the website: marked live after their latest re-send to WordPress (a re-sent page
 -- must be pushed live again). Built here, not as a correlated subquery, because BigQuery rejects those.
 -- Each work item (campaign + doctor + interview) and its latest archive/restore decision. Decisions made for the
@@ -223,6 +231,9 @@ queue_rows AS (
     COALESCE(wa.event_type = 'work_item.archived', FALSE) AS archived,
     IF(wa.event_type = 'work_item.archived', wa.reason, NULL) AS archive_reason,
     COALESCE(wa.event_type = 'work_item.archived' AND wa.do_not_use = 'true', FALSE) AS do_not_use,
+    COALESCE(wh.event_type = 'work_item.held', FALSE) AS held,
+    IF(wh.event_type = 'work_item.held', wh.reason, NULL) AS hold_note,
+    IF(wh.event_type = 'work_item.held', wh.event_timestamp, NULL) AS held_at,
     GREATEST(
       COALESCE(a.published_at, TIMESTAMP '1970-01-01'),
       COALESCE(a.marketing_approved_at, TIMESTAMP '1970-01-01'),
@@ -243,6 +254,7 @@ queue_rows AS (
   LEFT JOIN interview_articles a ON a.join_key = COALESCE(i.interview_id, CONCAT('no-interview:', cd.campaign_id, ':', cd.doctor_id))
   LEFT JOIN live_articles la ON la.entity_id = a.article_id
   LEFT JOIN queue_archive wa ON wa.work_item_id = CONCAT(cd.campaign_id, ':', cd.doctor_id, IF(i.interview_id IS NULL, '', CONCAT(':', i.interview_id)))
+  LEFT JOIN work_item_hold wh ON wh.entity_id = CONCAT(cd.campaign_id, ':', cd.doctor_id, ':', i.interview_id)
   -- Articles on WordPress stay in the queue until the team marks them live (pushed through Headless Hostman), then
   -- under "Published" for 30 days after they were marked live.
   WHERE COALESCE(a.status, i.status, cd.status) != 'PUBLISHED'
@@ -393,6 +405,13 @@ work_interviews AS (
     AND NOT (topic_id IS NOT NULL AND latest_topic_completion > completed_at
       AND (article_status IS NULL OR article_status = 'DO_NOT_USE'))
 ),
+-- Latest "hold for a future month" decision per interview's work item.
+work_item_hold AS (
+  SELECT entity_id, event_type, JSON_VALUE(payload, '$.reason') AS reason
+  FROM ${table('workflow_events')}
+  WHERE entity_type = 'work_item' AND event_type IN ('work_item.held', 'work_item.released')
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_timestamp DESC) = 1
+),
 campaign AS (
   SELECT campaign_name, CAST(campaign_month AS STRING) AS campaign_month,
     JSON_VALUE(TO_JSON_STRING(c), '$.interview_deadline') AS interview_deadline
@@ -421,7 +440,8 @@ campaign AS (
     a.current_version AS article_version,
     a.doctor_review_deadline,
     a.published_at,
-    COALESCE(a.published_url, '') AS published_url
+    COALESCE(a.published_url, '') AS published_url,
+    IF(wh.event_type = 'work_item.held', IF(NULLIF(TRIM(wh.reason), '') IS NULL, 'Yes', CONCAT('Yes: ', wh.reason)), '') AS on_hold
   FROM ${table('campaign_doctors')} cd
   CROSS JOIN campaign c
   JOIN ${table('doctors')} d USING (doctor_id)
@@ -429,6 +449,7 @@ campaign AS (
   LEFT JOIN work_interviews i ON i.campaign_id = cd.campaign_id AND i.doctor_id = cd.doctor_id
   LEFT JOIN ${table('campaign_topics')} t ON t.topic_id = i.topic_id
   LEFT JOIN interview_articles a ON a.join_key = COALESCE(i.interview_id, CONCAT('no-interview:', cd.campaign_id, ':', cd.doctor_id))
+  LEFT JOIN work_item_hold wh ON wh.entity_id = CONCAT(cd.campaign_id, ':', cd.doctor_id, ':', i.interview_id)
   WHERE cd.campaign_id = @campaign_id
 )
 SELECT TO_JSON_STRING(STRUCT(
@@ -535,7 +556,7 @@ function accessManagement(viewer: AccessClaims, env: AdminEnv): Record<string, u
 }
 
 // Actions the dashboard may send to the audited n8n command workflow (24).
-const ADMIN_ACTIONS = ['approve_for_doctor', 'approve_for_marketing', 'request_marketing_changes', 'mark_live_on_website', 'republish_to_wordpress', 'resend_interview_links', 'export_interview_links', 'change_campaign_deadline', 'create_practice_articles', 'import_transcript', 'archive_work_item', 'restore_work_item', 'generate_article', 'launch_campaign', 'archive_campaign', 'restore_campaign'] as const;
+const ADMIN_ACTIONS = ['approve_for_doctor', 'approve_for_marketing', 'request_marketing_changes', 'mark_live_on_website', 'republish_to_wordpress', 'resend_interview_links', 'export_interview_links', 'change_campaign_deadline', 'create_practice_articles', 'import_transcript', 'archive_work_item', 'restore_work_item', 'hold_work_item', 'release_work_item', 'generate_article', 'launch_campaign', 'archive_campaign', 'restore_campaign'] as const;
 
 function capabilities(viewer: AccessClaims, env: AdminEnv): Record<string, unknown> {
   const canAct = Boolean(viewer.email && actionEmails(env).includes(viewer.email) && env.ADMIN_COMMAND_SECRET && env.ADMIN_COMMAND_PATH);
@@ -611,7 +632,7 @@ export async function handleAdminCampaignStatusCsv(request: Request, env: Env, c
       ['Invitation Sent At', 'invitation_sent_at'], ['Interview Started At', 'interview_started_at'],
       ['Interview Completed At', 'interview_completed_at'], ['Article ID', 'article_id'], ['Article Version', 'article_version'],
       ['Interview Completion Deadline', 'interview_deadline'], ['Doctor Review Deadline', 'doctor_review_deadline'],
-      ['Published At', 'published_at'], ['Published URL', 'published_url'],
+      ['Published At', 'published_at'], ['Published URL', 'published_url'], ['On Hold for a Future Month', 'on_hold'],
     ];
     const lines = [
       columns.map(([label]) => csvCell(label)).join(','),

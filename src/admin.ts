@@ -78,6 +78,10 @@ type WorkItem = {
   archived?: boolean;
   archive_reason?: string | null;
   do_not_use?: boolean;
+  // Held for a future month's publishing (marked by the team). Reviews continue; the team does not push it live yet.
+  held?: boolean;
+  hold_note?: string | null;
+  held_at?: string | null;
   interview_id?: string;
 };
 
@@ -400,16 +404,23 @@ function queueStage(item: WorkItem): QueueStage {
   return 'invited';
 }
 
+// Held for a future month by the team: listed under "On hold" (with the interviews saved because a colleague already
+// recorded the practice's article) instead of "Active" and "Ready to push", so this month's lists stay clear.
+function isHeld(item: WorkItem): boolean {
+  return Boolean(item.held) && !item.archived;
+}
+
 // Filters follow the stages the team works in. Quick in-between steps (interview in progress, drafting, sending to
 // WordPress) are grouped with the stage around them; if one gets stuck it shows under "Needs attention".
 const QUEUE_FILTERS: Array<[string, string, (item: WorkItem) => boolean]> = [
   // In progress: leaves out doctors who have not responded to their invitation yet, and finished (published) items.
-  ['active', 'Active', (item) => !item.archived && !['invited', 'published', 'on_hold'].includes(queueStage(item))],
+  ['active', 'Active', (item) => !item.archived && !isHeld(item) && !['invited', 'published', 'on_hold'].includes(queueStage(item))],
   ['awaiting', 'Awaiting interview', (item) => !item.archived && ['invited', 'interview'].includes(queueStage(item))],
   ['doctor_review', 'Doctor review', (item) => !item.archived && ['drafting', 'doctor_review'].includes(queueStage(item))],
   ['marketing_review', 'Marketing review', (item) => !item.archived && queueStage(item) === 'marketing_review'],
-  ['on_hold', 'On hold', (item) => !item.archived && queueStage(item) === 'on_hold'],
-  ['ready', 'Ready to push', (item) => !item.archived && ['sending', 'ready_to_push'].includes(queueStage(item))],
+  // Saved interviews (a colleague already recorded the practice's article) and articles held for a future month.
+  ['on_hold', 'On hold', (item) => !item.archived && (queueStage(item) === 'on_hold' || isHeld(item))],
+  ['ready', 'Ready to push', (item) => !item.archived && !isHeld(item) && ['sending', 'ready_to_push'].includes(queueStage(item))],
   // Approved automatically because nobody responded in time: give these a closer look before they are pushed live.
   ['auto_approved', 'Auto-approved', (item) => !item.archived && !item.live_on_website && Boolean(item.doctor_auto_approved || item.marketing_auto_approved)],
   ['published', 'Published', (item) => !item.archived && queueStage(item) === 'published'],
@@ -442,11 +453,26 @@ function campaignScopedQueue(): WorkItem[] {
 function filteredQueue(): WorkItem[] {
   const matches = (QUEUE_FILTERS.find(([key]) => key === queueFilter) ?? QUEUE_FILTERS[0])[2];
   const needle = queueSearch.trim().toLowerCase();
-  return campaignScopedQueue().filter((item) => {
-    const haystack = [item.doctor_name, item.practice_name, item.topic_title, item.campaign_name, item.status]
+  const items = campaignScopedQueue().filter((item) => {
+    const haystack = [item.doctor_name, item.practice_name, item.topic_title, item.campaign_name, item.status,
+      isHeld(item) ? 'held hold' : '', item.hold_note]
       .filter(Boolean).join(' ').toLowerCase();
     return matches(item) && (!needle || haystack.includes(needle));
   });
+  // "On hold" is reviewed practice by practice (for example at the end of each month), so it is sorted by practice.
+  if (queueFilter === 'on_hold') {
+    const key = (item: WorkItem) => [item.practice_name || '~', item.campaign_name, item.doctor_name].join('\u0000').toLowerCase();
+    items.sort((a, b) => key(a).localeCompare(key(b)));
+  }
+  return items;
+}
+
+// How many articles a practice has in one campaign (leaving out archived ones), so doctors at the same practice
+// competing for the month are easy to spot.
+function practiceArticleCount(item: WorkItem): number {
+  if (!item.practice_name) return 0;
+  return (adminData?.overview.work_queue ?? []).filter((other) => other.campaign_id === item.campaign_id
+    && other.practice_name === item.practice_name && !other.archived && Boolean(other.article_id)).length;
 }
 
 type QueueStep = 'generate_article' | 'approve_for_doctor' | 'approve_for_marketing' | 'mark_live_on_website';
@@ -471,12 +497,32 @@ function queueNextStep(item: WorkItem): QueueStep | null {
   else if (!item.article_id || !item.current_version) step = null;
   else if (item.status === 'DOCTOR_REVIEW_PENDING') step = 'approve_for_doctor';
   else if (item.require_marketing_approval && /^(DOCTOR_APPROVED|DOCTOR_AUTO_APPROVED|MARKETING_REVIEW)$/.test(item.status)) step = 'approve_for_marketing';
-  else if (isReadyToPush(item)) step = 'mark_live_on_website';
+  // A held article waits for a future month, so it is not marked published from the queue.
+  else if (isReadyToPush(item) && !isHeld(item)) step = 'mark_live_on_website';
   return step && canAct(step) ? step : null;
 }
 
 function canSelect(item: WorkItem): boolean {
-  return Boolean(queueNextStep(item)) || canAct(item.archived ? 'restore_work_item' : 'archive_work_item');
+  return Boolean(queueNextStep(item)) || canAct(item.archived ? 'restore_work_item' : 'archive_work_item')
+    || (canHold(item) && canAct(item.held ? 'release_work_item' : 'hold_work_item'));
+}
+
+// Only an interview's own work item can be held (a doctor who has not recorded one has nothing to hold).
+function canHold(item: WorkItem): boolean {
+  return Boolean(item.interview_id) && !item.archived;
+}
+
+function holdFlag(item: WorkItem): string {
+  if (!isHeld(item)) return '';
+  const since = item.held_at ? ` since ${formatDate(item.held_at)}` : '';
+  return `<span class="admin-flag admin-flag-held" title="Held for a future month${escapeHtml(since)}. Reviews can still be finished; don\'t push it live until the hold is released.${item.hold_note ? ` Note: ${escapeHtml(item.hold_note)}` : ''}">On hold for a future month${item.hold_note ? `: ${escapeHtml(item.hold_note.slice(0, 60))}` : ''}</span>`;
+}
+
+function practiceShareFlag(item: WorkItem): string {
+  if (item.archived || !item.article_id) return '';
+  const count = practiceArticleCount(item);
+  if (count < 2) return '';
+  return `<span class="admin-flag admin-flag-muted" title="This practice has ${count} articles in this campaign. Consider holding the extra ones for a future month so they don\'t compete.">${count} articles at this practice this campaign</span>`;
 }
 
 function autoApprovalFlag(item: { marketing_auto_approved?: boolean; doctor_auto_approved?: boolean }): string {
@@ -506,7 +552,7 @@ function workItemRow(item: WorkItem): string {
       <td class="admin-select-cell">${canSelect(item) ? `<input type="checkbox" data-item-select="${escapeHtml(item.work_item_id)}" aria-label="Select ${escapeHtml(doctor)}" ${selectedWorkItems.has(item.work_item_id) ? 'checked' : ''} />` : ''}</td>
       <td><strong>${escapeHtml(doctor)}</strong><small>${escapeHtml(item.practice_name || 'Practice not assigned')}</small></td>
       <td><strong>${escapeHtml(item.topic_title)}</strong><small>${escapeHtml(item.campaign_name)}</small></td>
-      <td>${statusPill(isReadyToPush(item) ? 'READY_TO_PUSH' : item.status)}${archiveFlag(item)}${stalledFlag(item)}${autoApprovalFlag(item)}${step ? `<small class="admin-next-step">Next: ${escapeHtml(queueStepLabels[step].verb)}</small>` : ''}</td>
+      <td>${statusPill(isReadyToPush(item) ? 'READY_TO_PUSH' : item.status)}${archiveFlag(item)}${holdFlag(item)}${stalledFlag(item)}${autoApprovalFlag(item)}${practiceShareFlag(item)}${step ? `<small class="admin-next-step">Next: ${escapeHtml(queueStepLabels[step].verb)}</small>` : ''}</td>
       <td><time datetime="${escapeHtml(item.updated_at)}">${escapeHtml(formatDate(item.updated_at, true))}</time></td>
       <td><button class="admin-text-button" type="button" data-view-item="${escapeHtml(item.work_item_id)}">View</button></td>
     </tr>`;
@@ -579,13 +625,15 @@ function selectedQueueItems(): WorkItem[] {
   return (adminData?.overview.work_queue ?? []).filter((item) => selectedWorkItems.has(item.work_item_id) && canSelect(item));
 }
 
-type BulkAction = 'next' | 'archive' | 'do_not_use' | 'restore';
+type BulkAction = 'next' | 'archive' | 'do_not_use' | 'restore' | 'hold' | 'release';
 
 // Which selected items each bulk button would act on.
 function bulkTargets(action: BulkAction, selected = selectedQueueItems()): WorkItem[] {
   if (action === 'next') return selected.filter((item) => queueNextStep(item));
   if (action === 'archive') return canAct('archive_work_item') ? selected.filter((item) => !item.archived) : [];
   if (action === 'do_not_use') return canAct('archive_work_item') ? selected.filter((item) => !item.do_not_use) : [];
+  if (action === 'hold') return canAct('hold_work_item') ? selected.filter((item) => canHold(item) && !item.held) : [];
+  if (action === 'release') return canAct('release_work_item') ? selected.filter((item) => canHold(item) && item.held) : [];
   return canAct('restore_work_item') ? selected.filter((item) => item.archived) : [];
 }
 
@@ -639,7 +687,9 @@ async function submitBulkStep(event: SubmitEvent): Promise<void> {
       ? step === 'generate_article'
         ? { action: step, interview_id: item.interview_id }
         : { action: step, article_id: item.article_id, expected_status: item.status, expected_version: item.current_version }
-      : { action: action === 'restore' ? 'restore_work_item' : 'archive_work_item', do_not_use: action === 'do_not_use', interview_id: item.interview_id || '' };
+      : action === 'hold' || action === 'release'
+        ? { action: action === 'hold' ? 'hold_work_item' : 'release_work_item', interview_id: item.interview_id }
+        : { action: action === 'restore' ? 'restore_work_item' : 'archive_work_item', do_not_use: action === 'do_not_use', interview_id: item.interview_id || '' };
     try {
       await postAdminCommand({ ...command, campaign_id: item.campaign_id, doctor_id: item.doctor_id, reason });
       done += 1;
@@ -679,15 +729,17 @@ function renderQueue(data: AdminResponse): string {
       </div>
       <form class="admin-bulk-publish" id="admin-bulk-step" hidden novalidate>
         <strong data-bulk-count></strong>
-        <label class="admin-bulk-note"><span class="sr-only">Reason or note</span><textarea name="reason" rows="2" maxlength="2000" placeholder="Reason or note. Required for approvals and for “Do not use”; optional for marking published or archiving."></textarea></label>
+        <label class="admin-bulk-note"><span class="sr-only">Reason or note</span><textarea name="reason" rows="2" maxlength="2000" placeholder="Reason or note. Required for approvals and for “Do not use”; optional for marking published, archiving, or holding (for example, the month to publish)."></textarea></label>
         <label class="admin-confirm-check"><input name="confirmation" type="checkbox" /> I confirm the action for the selected articles.</label>
         <div class="admin-bulk-actions">
           <button class="admin-primary-button" type="submit" data-bulk-action="next" data-label="Move to next step">Move to next step</button>
           <button class="admin-secondary-button" type="submit" data-bulk-action="archive" data-label="Archive" title="Hides the item from active views. Automation continues.">Archive</button>
           <button class="admin-secondary-button" type="submit" data-bulk-action="do_not_use" data-label="Do not use" title="Stops all automation for the article (reviews, auto-approval, WordPress) and archives it.">Do not use</button>
           <button class="admin-secondary-button" type="submit" data-bulk-action="restore" data-label="Restore">Restore</button>
+          <button class="admin-secondary-button" type="submit" data-bulk-action="hold" data-label="Hold for a future month" title="Lists the article under On hold to publish in a later month. Reviews continue.">Hold for a future month</button>
+          <button class="admin-secondary-button" type="submit" data-bulk-action="release" data-label="Release hold" title="Returns a held article to this month's lists.">Release hold</button>
         </div>
-        <p class="admin-bulk-help">Archive only hides an item. “Do not use” also stops every automatic step for that article, so it is never auto-approved or sent to WordPress. Both can be undone with Restore.</p>
+        <p class="admin-bulk-help">Archive only hides an item. “Do not use” also stops every automatic step for that article, so it is never auto-approved or sent to WordPress. Both can be undone with Restore. “Hold for a future month” lists the article under <b>On hold</b> (the note can say which month); reviews continue, and “Release hold” brings it back.</p>
         <p class="admin-form-message" id="admin-bulk-step-message" role="status"></p>
       </form>
       <div class="admin-table-wrap">
@@ -2151,6 +2203,63 @@ function archivePanel(detail: WorkItemDetail, enabledActions: string[]): string 
     </form>`;
 }
 
+// Latest "hold for a future month" decision for this interview's work item.
+function workItemHoldState(detail: WorkItemDetail): { held: boolean; note: string; since: string } {
+  if (!detail.item.interview_id) return { held: false, note: '', since: '' };
+  const entity = `${detail.item.campaign_id}:${detail.item.doctor_id}:${detail.item.interview_id}`;
+  const latest = detail.events
+    .filter((event) => event.entity_type === 'work_item' && String(event.entity_id) === entity
+      && (event.event_type === 'work_item.held' || event.event_type === 'work_item.released'))
+    .sort((a, b) => String(b.event_timestamp).localeCompare(String(a.event_timestamp)))[0];
+  if (!latest || latest.event_type !== 'work_item.held') return { held: false, note: '', since: '' };
+  let payload: { reason?: string } = {};
+  try { payload = JSON.parse(String((latest as WorkflowEvent & { payload?: string }).payload ?? '{}')); } catch { payload = {}; }
+  return { held: true, note: String(payload.reason ?? ''), since: latest.event_timestamp };
+}
+
+function holdPanel(detail: WorkItemDetail, enabledActions: string[]): string {
+  if (!detail.item.interview_id || workItemArchiveState(detail).archived) return '';
+  const state = workItemHoldState(detail);
+  if (state.held) {
+    return `
+      <form id="admin-hold-form" class="admin-archive-panel" data-hold-action="release">
+        <strong>On hold for a future month</strong>
+        <p>Held since ${escapeHtml(formatDate(state.since))}${state.note ? `. Note: ${escapeHtml(state.note)}` : ''}. Reviews can still be finished; don’t push it live until the hold is released.</p>
+        ${enabledActions.includes('release_work_item') ? '<button class="admin-secondary-button" type="submit">Release hold</button>' : ''}
+        <p class="admin-form-message" id="hold-form-message" role="status"></p>
+      </form>`;
+  }
+  if (!enabledActions.includes('hold_work_item')) return '';
+  return `
+    <form id="admin-hold-form" class="admin-archive-panel" data-hold-action="hold">
+      <strong>Hold for a future month</strong>
+      <p>For example, when another doctor at this practice already has this month’s article. It moves to <b>On hold</b>, where held articles are listed by practice. Reviews continue; nothing is published or emailed.</p>
+      <label>Note (optional)<textarea name="reason" rows="2" maxlength="2000" placeholder="Publish in February / Second article at this practice…"></textarea></label>
+      <button class="admin-secondary-button" type="submit">Hold for a future month</button>
+      <p class="admin-form-message" id="hold-form-message" role="status"></p>
+    </form>`;
+}
+
+async function submitHold(event: SubmitEvent, detail: WorkItemDetail): Promise<void> {
+  event.preventDefault();
+  const form = event.currentTarget as HTMLFormElement;
+  const hold = form.dataset.holdAction === 'hold';
+  const message = form.querySelector<HTMLElement>('#hold-form-message');
+  const button = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+  if (button) button.disabled = true;
+  if (message) message.textContent = 'Saving…';
+  try {
+    await postAdminCommand({ action: hold ? 'hold_work_item' : 'release_work_item', interview_id: detail.item.interview_id || '',
+      campaign_id: detail.item.campaign_id, doctor_id: detail.item.doctor_id,
+      reason: String(new FormData(form).get('reason') ?? '').trim() });
+    if (message) message.textContent = hold ? 'On hold.' : 'Hold released.';
+    await initializeAdmin();
+  } catch (error) {
+    if (message) message.textContent = friendlyCommandError(error);
+    if (button) button.disabled = false;
+  }
+}
+
 async function submitArchive(event: SubmitEvent, detail: WorkItemDetail): Promise<void> {
   event.preventDefault();
   const form = event.currentTarget as HTMLFormElement;
@@ -2299,6 +2408,7 @@ function renderWorkItemDetail(response: WorkItemDetailResponse): void {
     ${resendPanel(detail, response.capabilities.enabledActions)}
     ${addTranscriptPanel(detail, response.capabilities.enabledActions)}
     ${resendLinksPanel(detail, response.capabilities.enabledActions)}
+    ${holdPanel(detail, response.capabilities.enabledActions)}
     ${archivePanel(detail, response.capabilities.enabledActions)}`;
 
   const iframe = content.querySelector<HTMLIFrameElement>('.admin-article-preview');
@@ -2321,6 +2431,7 @@ function renderWorkItemDetail(response: WorkItemDetailResponse): void {
     const counter = addTranscriptForm.querySelector<HTMLElement>('#add-transcript-word-count');
     if (counter) counter.textContent = `${words} word${words === 1 ? '' : 's'}${words < MIN_TRANSCRIPT_WORDS ? ` (about ${MIN_TRANSCRIPT_WORDS} needed)` : ''}`;
   });
+  content.querySelector<HTMLFormElement>('#admin-hold-form')?.addEventListener('submit', (event) => void submitHold(event, detail));
   content.querySelector<HTMLFormElement>('#admin-archive-form')?.addEventListener('submit', (event) => void submitArchive(event, detail));
 }
 

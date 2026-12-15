@@ -221,6 +221,7 @@ boundary.
   - that no page already exists at `<practice website>/blog/<slug>/` for any selected practice.
 
   Any problem is listed; clicking launch again launches anyway.
+- **Hold for a future month:** in an article view (or for several ticked articles, with the queue's **Hold for a future month** button), the team can hold an article to publish in a later month, for example when another doctor at the same practice already has this month's article. An optional note can say which month. Workflow 24 (`hold_work_item` / `release_work_item`) records `work_item.held` or `work_item.released` for that interview's work item; no article status changes, so reviews (and auto-approvals) continue and nothing is published or emailed. Held articles leave **Active** and **Ready to push** and appear under **On hold**, sorted by practice, with the interviews saved because a colleague already recorded the practice's article. They are flagged "On hold for a future month", and the queue does not offer "mark as published" for them. **Release hold** returns an article to the normal lists. The campaign status CSV has an "On Hold for a Future Month" column. Rows whose practice has two or more articles in the same campaign are flagged "N articles at this practice this campaign".
 - **Work queue multi-select:** tick articles and use **Move selected to next step**. Each article gets the step shown under its status, sent as its own audited command. The **Ready to push** filter lists articles on WordPress waiting for the team to push them live through Headless Hostman.
 - **Marketing auto-approval (workflow 21):** a marketing review nobody answers within 24 hours is approved automatically and sent to WordPress. Only reviews requested in the last 7 days are included, at most 25 per run. Auto-approved articles (doctor or marketing) are flagged "Auto-approved · check carefully" in the queue and in the article view, so the team gives them extra attention before pushing live.
 - Actions handled by workflow 24 (`mark_live_on_website`, `request_marketing_changes`) and the marketing auto-approval (workflow 21) only work after the updated workflows are imported and activated in n8n.
@@ -233,7 +234,8 @@ boundary.
   - **Awaiting interview**: invited, including interviews in progress.
   - **Doctor review**: includes drafting.
   - **Marketing review**.
-  - **Ready to push**: includes sending to WordPress.
+  - **On hold**: interviews saved for a later month because a colleague already recorded the practice's article, and articles the team held for a future month, sorted by practice.
+  - **Ready to push**: includes sending to WordPress (held articles are listed under On hold instead).
   - **Auto-approved**: needs a closer look before it is pushed live.
   - **Published**: marked live in the last 30 days.
   - **Needs attention**: errors, plus anything stalled at a step.

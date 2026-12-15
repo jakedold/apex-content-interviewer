@@ -25,6 +25,7 @@ Version-controlled workflow exports:
 - `14-record-marketing-review-response.json`
 - `15-publish-approved-article-to-wordpress.json`
 - `24-admin-command-router.json` also handles `import_transcript` (Add a transcript): it saves a pasted conversation as a completed interview and starts workflow 06. A campaign launched with `send_mode` `none` sends no invitations (doctors are `NO_INVITATION`).
+- `24-admin-command-router.json` also handles `hold_work_item` and `release_work_item` (Hold for a future month): its **Hold or Release Work Item** step records `work_item.held` or `work_item.released` for one interview's work item. No article status changes. After importing, connect BigQuery on that step.
 - `16-send-doctor-message.json` — sends every doctor email. When the sender passes `email_json` (greeting, intro, buttons, closing lines), its **Build Doctor Email** step renders the branded Apex design: logo at the top, simple letter wording, one button per link, and the mission line at the bottom. Without `email_json`, it sends the plain-text wording as simple HTML (the Gmail step always sends HTML; n8n does not accept a formula there). Senders: 02 (invitations), 07 (review requests and revised drafts), 17 (review reminders), and 24 (resent interview links).
 - `26-interview-reminders.json` — hourly interview reminders, following each campaign's **Interview reminders** setting:
   - auto: two reminders if doctors have two weeks or more, otherwise one;

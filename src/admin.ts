@@ -62,6 +62,8 @@ type WorkItem = {
   doctor_name: string;
   credentials: string | null;
   practice_name: string | null;
+  // Website domain (locations that share a website share a blog page, so they count as one practice).
+  site_key?: string | null;
   article_id: string;
   topic_title: string;
   status: string;
@@ -83,6 +85,14 @@ type WorkItem = {
   hold_note?: string | null;
   held_at?: string | null;
   interview_id?: string;
+  interview_completed_at?: string | null;
+  // Possible duplicate: other articles competing for the same website in this campaign (not archived, "Do not use",
+  // failed, or held), and whether an administrator confirmed this one is not a duplicate.
+  site_rival_count?: number | null;
+  duplicate_cleared?: boolean;
+  // Articles this doctor had published on this website in earlier campaigns (sent through this app).
+  doctor_site_articles?: number | null;
+  doctor_site_last_published_at?: string | null;
 };
 
 type WorkflowEvent = {
@@ -420,6 +430,8 @@ const QUEUE_FILTERS: Array<[string, string, (item: WorkItem) => boolean]> = [
   ['marketing_review', 'Marketing review', (item) => !item.archived && queueStage(item) === 'marketing_review'],
   // Saved interviews (a colleague already recorded the practice's article) and articles held for a future month.
   ['on_hold', 'On hold', (item) => !item.archived && (queueStage(item) === 'on_hold' || isHeld(item))],
+  // More than one article for the same practice website this campaign: pick one before it goes to WordPress.
+  ['duplicates', 'Possible duplicates', (item) => isPossibleDuplicate(item) || (!item.archived && siteCompetitors(item).some(isPossibleDuplicate))],
   ['ready', 'Ready to push', (item) => !item.archived && !isHeld(item) && ['sending', 'ready_to_push'].includes(queueStage(item))],
   // Approved automatically because nobody responded in time: give these a closer look before they are pushed live.
   ['auto_approved', 'Auto-approved', (item) => !item.archived && !item.live_on_website && Boolean(item.doctor_auto_approved || item.marketing_auto_approved)],
@@ -460,19 +472,113 @@ function filteredQueue(): WorkItem[] {
     return matches(item) && (!needle || haystack.includes(needle));
   });
   // "On hold" is reviewed practice by practice (for example at the end of each month), so it is sorted by practice.
-  if (queueFilter === 'on_hold') {
+  if (queueFilter === 'on_hold' || queueFilter === 'duplicates') {
     const key = (item: WorkItem) => [item.practice_name || '~', item.campaign_name, item.doctor_name].join('\u0000').toLowerCase();
     items.sort((a, b) => key(a).localeCompare(key(b)));
   }
   return items;
 }
 
-// How many articles a practice has in one campaign (leaving out archived ones), so doctors at the same practice
-// competing for the month are easy to spot.
-function practiceArticleCount(item: WorkItem): number {
-  if (!item.practice_name) return 0;
-  return (adminData?.overview.work_queue ?? []).filter((other) => other.campaign_id === item.campaign_id
-    && other.practice_name === item.practice_name && !other.archived && Boolean(other.article_id)).length;
+// Possible duplicates. Locations that share a website share one blog page, so only one article a month should reach
+// WordPress for it: taking one down afterwards is a lot of work and breaks the slug. Articles compete unless archived,
+// "Do not use", rejected, failed, or held for a future month. The WordPress workflows refuse to send a competing article
+// until the team archives the others or confirms it is not a duplicate (the same rules, in the overview query).
+function siteKey(item: WorkItem): string {
+  return item.site_key || item.practice_name || '';
+}
+
+function isCompeting(item: WorkItem): boolean {
+  const status = String(item.status || '').toUpperCase();
+  return Boolean(item.article_id) && !item.archived && !isHeld(item)
+    && !/^(DO_NOT_USE|REJECTED)$/.test(status) && !/FAILED/.test(status);
+}
+
+// The other articles competing with this one for its website this campaign (the item itself is left out).
+function siteCompetitors(item: WorkItem): WorkItem[] {
+  if (!siteKey(item) || !item.article_id) return [];
+  return (adminData?.overview.work_queue ?? []).filter((other) => other.work_item_id !== item.work_item_id
+    && other.campaign_id === item.campaign_id && siteKey(other) === siteKey(item) && isCompeting(other));
+}
+
+function isOnWordPress(item: WorkItem): boolean {
+  return String(item.status || '').toUpperCase() === 'PUBLISHED' || Boolean(item.published_url);
+}
+
+// Not yet on WordPress, competing with another article for the website, and not cleared by an administrator.
+function isPossibleDuplicate(item: WorkItem): boolean {
+  if (!item.article_id || item.archived || item.duplicate_cleared || isOnWordPress(item)) return false;
+  const status = String(item.status || '').toUpperCase();
+  if (/^(DO_NOT_USE|REJECTED)$/.test(status) || /FAILED/.test(status)) return false;
+  return Number(item.site_rival_count ?? 0) > 0 || siteCompetitors(item).length > 0;
+}
+
+function doctorLabel(item: WorkItem): string {
+  return [item.doctor_name, item.credentials].filter(Boolean).join(', ');
+}
+
+// Which article to move forward with, among the articles competing for one website this campaign:
+//   1. one already on WordPress (it is the website's article this month);
+//   2. a doctor the website has not featured before (or featured longest ago), so a different doctor is featured;
+//   3. the clearly fuller interview (at least 25% more words), as the article with more to offer;
+//   4. the doctor who completed the interview first.
+// Only articles sent through this app are known; posts added to a website by hand are not.
+type DuplicateRecommendation = { item: WorkItem; reason: string };
+function duplicateRecommendation(item: WorkItem): DuplicateRecommendation | null {
+  const group = [item, ...siteCompetitors(item)];
+  if (group.length < 2) return null;
+  const onWordPress = group.find(isOnWordPress);
+  if (onWordPress) return { item: onWordPress, reason: 'it is already on WordPress for this website' };
+  const time = (value?: string | null) => (value ? Date.parse(String(value).replace(' UTC', 'Z').replace(' ', 'T')) || 0 : 0);
+  const featured = (entry: WorkItem) => Number(entry.doctor_site_articles ?? 0) > 0;
+  const words = (entry: WorkItem) => Number(entry.transcript_words ?? 0);
+  const completed = (entry: WorkItem) => time(entry.interview_completed_at) || Number.MAX_SAFE_INTEGER;
+  // Returns the better of two articles and why it won.
+  const better = (a: WorkItem, b: WorkItem): [WorkItem, string] => {
+    if (featured(a) !== featured(b)) {
+      const pick = featured(a) ? b : a;
+      return [pick, `${pick.doctor_name || 'This doctor'} has not had an article on this website yet`];
+    }
+    if (featured(a) && time(a.doctor_site_last_published_at) !== time(b.doctor_site_last_published_at)) {
+      const pick = time(a.doctor_site_last_published_at) < time(b.doctor_site_last_published_at) ? a : b;
+      return [pick, `${pick.doctor_name || 'This doctor'} was featured on this website longest ago`];
+    }
+    const [longer, shorter] = words(a) >= words(b) ? [a, b] : [b, a];
+    if (words(longer) >= Math.max(1, words(shorter)) * 1.25) {
+      return [longer, `the interview is fuller (${words(longer).toLocaleString()} words vs ${words(shorter).toLocaleString()})`];
+    }
+    const pick = completed(a) <= completed(b) ? a : b;
+    return [pick, `${pick.doctor_name || 'This doctor'} completed the interview first`];
+  };
+  let best = group[0];
+  for (const entry of group.slice(1)) best = better(best, entry)[0];
+  // Explain the pick against the strongest other article.
+  const others = group.filter((entry) => entry !== best);
+  let runnerUp = others[0];
+  for (const entry of others.slice(1)) runnerUp = better(runnerUp, entry)[0];
+  const reason = better(best, runnerUp)[1];
+  return { item: best, reason };
+}
+
+// The article view's explanation of a possible duplicate (HTML): the competing articles and the recommendation.
+function duplicateNotice(item: WorkItem): string {
+  const others = siteCompetitors(item);
+  const count = Math.max(others.length, Number(item.site_rival_count ?? 0));
+  const pick = duplicateRecommendation(item);
+  const describe = (entry: WorkItem) => {
+    const history = Number(entry.doctor_site_articles ?? 0) > 0
+      ? `${entry.doctor_site_articles} earlier article${Number(entry.doctor_site_articles) === 1 ? '' : 's'} on this website`
+      : 'no earlier articles on this website';
+    const words = typeof entry.transcript_words === 'number' ? `${entry.transcript_words.toLocaleString()}-word interview` : '';
+    const done = entry.interview_completed_at ? `completed ${formatDate(entry.interview_completed_at)}` : '';
+    return `<li><strong>${escapeHtml(doctorLabel(entry))}</strong>${entry.work_item_id === item.work_item_id ? ' (this article)' : ''}: ${escapeHtml([titleCase(entry.status || ''), words, done, history].filter(Boolean).join(' · '))}</li>`;
+  };
+  const advice = pick
+    ? pick.item.work_item_id === item.work_item_id
+      ? `<p><strong>Recommended: move forward with this article</strong>, because ${escapeHtml(pick.reason)}. Archive the other${others.length === 1 ? '' : 's'} or mark ${others.length === 1 ? 'it' : 'them'} “Do not use” (or hold for a future month), then send this one.</p>`
+      : `<p><strong>Recommended: ${escapeHtml(doctorLabel(pick.item))}’s article instead</strong>, because ${escapeHtml(pick.reason)}. Consider archiving this one, marking it “Do not use”, or holding it for a future month.</p>`
+    : '';
+  return `<strong>Possible duplicate</strong><p>This practice’s website (shared by any locations with the same website) has ${count} other article${count === 1 ? '' : 's'} in this campaign. Only one should go to WordPress.</p>
+    ${others.length ? `<ul>${[item, ...others].map(describe).join('')}</ul>` : ''}${advice}`;
 }
 
 type QueueStep = 'generate_article' | 'approve_for_doctor' | 'approve_for_marketing' | 'mark_live_on_website';
@@ -496,7 +602,8 @@ function queueNextStep(item: WorkItem): QueueStep | null {
   // A too-short interview has no next step here; resend the interview link from the article view.
   else if (!item.article_id || !item.current_version) step = null;
   else if (item.status === 'DOCTOR_REVIEW_PENDING') step = 'approve_for_doctor';
-  else if (item.require_marketing_approval && /^(DOCTOR_APPROVED|DOCTOR_AUTO_APPROVED|MARKETING_REVIEW)$/.test(item.status)) step = 'approve_for_marketing';
+  // A possible duplicate is approved from its article view only, where the team confirms it is not a duplicate.
+  else if (item.require_marketing_approval && /^(DOCTOR_APPROVED|DOCTOR_AUTO_APPROVED|MARKETING_REVIEW)$/.test(item.status)) step = isPossibleDuplicate(item) ? null : 'approve_for_marketing';
   // A held article waits for a future month, so it is not marked published from the queue.
   else if (isReadyToPush(item) && !isHeld(item)) step = 'mark_live_on_website';
   return step && canAct(step) ? step : null;
@@ -520,9 +627,19 @@ function holdFlag(item: WorkItem): string {
 
 function practiceShareFlag(item: WorkItem): string {
   if (item.archived || !item.article_id) return '';
-  const count = practiceArticleCount(item);
+  if (isPossibleDuplicate(item)) {
+    const others = siteCompetitors(item);
+    const count = Math.max(others.length, Number(item.site_rival_count ?? 0));
+    const pick = duplicateRecommendation(item);
+    const isPick = pick?.item.work_item_id === item.work_item_id;
+    const advice = pick ? (isPick ? `Recommended to move forward: ${pick.reason}.` : `Recommended instead: ${doctorLabel(pick.item)}, because ${pick.reason}.`) : '';
+    const title = `${count} other article${count === 1 ? '' : 's'} for this practice's website${others.length ? ` (${others.map(doctorLabel).join('; ')})` : ''} this campaign. Only one should go to WordPress: archive or mark the others "Do not use", or hold them for a future month. ${advice}`;
+    const label = pick ? (isPick ? 'Possible duplicate · recommended' : `Possible duplicate · recommend ${pick.item.doctor_name || 'another article'}`) : 'Possible duplicate';
+    return `<span class="admin-flag admin-flag-duplicate" title="${escapeHtml(title)}">${escapeHtml(label)}</span>`;
+  }
+  const count = siteCompetitors(item).length + 1;
   if (count < 2) return '';
-  return `<span class="admin-flag admin-flag-muted" title="This practice has ${count} articles in this campaign. Consider holding the extra ones for a future month so they don\'t compete.">${count} articles at this practice this campaign</span>`;
+  return `<span class="admin-flag admin-flag-muted" title="This practice's website (shared by any locations with the same website) has ${count} articles in this campaign.">${count} articles on this practice's website this campaign</span>`;
 }
 
 function autoApprovalFlag(item: { marketing_auto_approved?: boolean; doctor_auto_approved?: boolean }): string {
@@ -769,6 +886,7 @@ function campaignCard(campaign: Campaign): string {
         <h3>${escapeHtml(campaign.campaign_name)}</h3>
         <div class="admin-campaign-actions">
           <button class="admin-text-button" type="button" data-export-campaign="${escapeHtml(campaign.campaign_id)}">Download status CSV</button>
+          ${campaign.preview_only ? '' : `<button class="admin-text-button" type="button" data-export-campaign="${escapeHtml(campaign.campaign_id)}" data-export-kind="final" title="One row per practice: the article published for its website this month (doctor or practice article), its final status, and its links">Download final CSV</button>`}
           <button class="admin-text-button" type="button" data-duplicate-campaign="${escapeHtml(campaign.campaign_id)}">Duplicate</button>
           ${!archived && canAct('change_campaign_deadline') ? `<button class="admin-text-button" type="button" data-change-deadline="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}" data-current-deadline="${escapeHtml(String(campaign.interview_deadline ?? '').slice(0, 10))}">Change deadline</button>` : ''}
           ${!archived && canAct('export_interview_links') ? `<button class="admin-text-button" type="button" data-export-links="${escapeHtml(campaign.campaign_id)}" data-campaign-name="${escapeHtml(campaign.campaign_name)}">Export interview links</button>` : ''}
@@ -864,13 +982,17 @@ function attachCampaignCardActions(): void {
 }
 
 // Practice articles: one practice-voice article per campaign topic (no byline or doctor bio), written in the background
-// (workflow 27) from the doctors' articles, for practices whose doctors did not record an interview. The marketing team
-// downloads each article and the practice list, then posts them; nothing is published or emailed from here.
+// (workflow 27) from the doctors' articles, for practice websites with no doctor interview. Once approved, each article
+// is sent to WordPress (workflow 28) for the websites assigned its topic, and waits there to be pushed live, like doctor
+// articles. Locations that share a website (and so a blog page) get one article.
 type PracticeArticleTopic = { topic_id: string; topic_title: string; featured_image_source_url: string; featured_image_alt_text: string;
   wordpress_slug: string; generated_at: string | null; source_count: number; article_html: string; review_document_markdown: string;
-  metadata: Record<string, unknown>; failed_at: string | null; failed_reason: string | null };
+  metadata: Record<string, unknown>; failed_at: string | null; failed_reason: string | null; approved_at: string | null };
+type PracticeArticleSite = { site_key: string; website_domain: string | null; practice_names: string[]; practice_id: string;
+  publishing_ready: boolean; topic_id: string | null;
+  sent: { requested_at: string; published_url: string | null; published_at: string | null; live_at: string | null } | null };
 type PracticeArticlesData = { campaign_id: string; campaign_name: string; requested_at: string | null; topics: PracticeArticleTopic[];
-  practices: Array<{ practice_id: string; practice_name: string | null; website_domain: string | null; topic_id: string | null }> };
+  sites: PracticeArticleSite[] };
 const practiceArticles = new Map<string, PracticeArticlesData>();
 
 function practicePanel(campaignId: string): HTMLElement | null {
@@ -917,28 +1039,81 @@ function practiceTopicStatus(topic: PracticeArticleTopic, requestedAt: string | 
   return 'Not written yet';
 }
 
+// Where a practice website's article stands: not sent, on its way to WordPress, waiting on WordPress, or published.
+type PracticeSiteStage = 'not_ready' | 'not_sent' | 'sending' | 'stuck' | 'on_wordpress' | 'published';
+function practiceSiteStage(site: PracticeArticleSite): PracticeSiteStage {
+  const sent = site.sent;
+  if (!sent) return site.publishing_ready ? 'not_sent' : 'not_ready';
+  if (sent.live_at && (!sent.published_at || sent.live_at >= sent.published_at) && (!sent.published_at || sent.published_at >= sent.requested_at)) return 'published';
+  if (sent.published_at && sent.published_at >= sent.requested_at) return 'on_wordpress';
+  return Date.now() - new Date(sent.requested_at).getTime() > 30 * 60_000 ? 'stuck' : 'sending';
+}
+
+function practiceSiteStatus(site: PracticeArticleSite): string {
+  const stage = practiceSiteStage(site);
+  if (stage === 'not_ready') return 'Can’t be sent: no verified WordPress setup for this practice';
+  if (stage === 'not_sent') return 'Not sent yet';
+  if (stage === 'sending') return 'Sending to WordPress…';
+  if (stage === 'stuck') return `Sent ${formatDate(site.sent?.requested_at ?? null, true)} but not on WordPress yet: check workflow 28 in n8n`;
+  if (stage === 'on_wordpress') return 'On WordPress: push live, then mark published';
+  return `Published ${formatDate(site.sent?.live_at ?? null)}`;
+}
+
+// The websites assigned a topic that "Approve and send" would send to: not sent yet, sent an older version of the
+// article, or sent over 30 minutes ago without reaching WordPress (sending again updates the same WordPress post).
+function practiceSendTargets(data: PracticeArticlesData, topic: PracticeArticleTopic): PracticeArticleSite[] {
+  if (!topic.generated_at) return [];
+  return data.sites.filter((site) => site.topic_id === topic.topic_id && site.publishing_ready
+    && (!site.sent || site.sent.requested_at < topic.generated_at! || practiceSiteStage(site) === 'stuck'));
+}
+
 function renderPracticeArticles(campaignId: string, note = ''): void {
   const panel = practicePanel(campaignId);
   const data = practiceArticles.get(campaignId);
   if (!panel || !data) return;
-  const counts = new Map<string, number>();
-  for (const practice of data.practices) if (practice.topic_id) counts.set(practice.topic_id, (counts.get(practice.topic_id) ?? 0) + 1);
+  const topics = new Map(data.topics.map((topic) => [topic.topic_id, topic]));
   const anyWritten = data.topics.some((topic) => topic.generated_at);
   const canWrite = canAct('create_practice_articles');
+  const canSend = canAct('send_practice_article');
+  const canMarkLive = canAct('mark_practice_article_live');
+  const plural = (count: number, word: string) => `${count} ${word}${count === 1 ? '' : 's'}`;
   panel.innerHTML = `
     <h4>Practice articles</h4>
-    <p class="admin-practice-note">One article per topic, written in the practice's voice with no byline or doctor bio, from this month's doctor articles on that topic. They are for the <strong>${data.practices.length}</strong> practice${data.practices.length === 1 ? '' : 's'} with no completed interview, and each practice is assigned one topic in turn, so each article appears on as few websites as possible. Write them after the interview deadline. Nothing is published or emailed from here.</p>
+    <p class="admin-practice-note">One article per topic, written in the practice's voice with no byline or doctor bio, from this month's doctor articles on that topic. They are for the <strong>${plural(data.sites.length, 'practice website')}</strong> with no completed doctor interview (locations that share a website count once), and each website is assigned one topic in turn, so each article appears on as few websites as possible. Write them after the interview deadline, review each one, then <b>Approve and send to WordPress</b>: it waits there to be pushed live through Headless Hostman, like doctor articles. Nothing is emailed.</p>
     <ul class="admin-practice-topics">
-      ${data.topics.map((topic) => `
+      ${data.topics.map((topic) => {
+        const assigned = data.sites.filter((site) => site.topic_id === topic.topic_id);
+        const targets = practiceSendTargets(data, topic);
+        const resend = targets.some((site) => site.sent);
+        const onWordPress = assigned.filter((site) => ['on_wordpress', 'published'].includes(practiceSiteStage(site))).length;
+        return `
         <li>
           <div><strong>${escapeHtml(topic.topic_title)}</strong><span>${practiceTopicStatus(topic, data.requested_at)}</span>
-            <small>Assigned to ${counts.get(topic.topic_id) ?? 0} practice${(counts.get(topic.topic_id) ?? 0) === 1 ? '' : 's'}</small></div>
-          ${topic.generated_at ? `<button class="admin-text-button" type="button" data-practice-download="${escapeHtml(topic.topic_id)}">Download article</button>` : ''}
-        </li>`).join('')}
+            <small>Assigned to ${plural(assigned.length, 'website')}${onWordPress ? ` · ${onWordPress} on WordPress` : ''}</small></div>
+          <div class="admin-practice-topic-actions">
+            ${topic.generated_at ? `<button class="admin-text-button" type="button" data-practice-download="${escapeHtml(topic.topic_id)}">Download article</button>` : ''}
+            ${canSend && targets.length ? `<button class="admin-secondary-button" type="button" data-practice-send="${escapeHtml(topic.topic_id)}">${resend ? 'Send the updated article' : 'Approve and send'} to WordPress (${plural(targets.length, 'website')})</button>` : ''}
+          </div>
+        </li>`;
+      }).join('')}
     </ul>
+    ${data.sites.length ? `
+    <table class="admin-practice-sites">
+      <thead><tr><th>Website</th><th>Topic</th><th>Status</th><th></th></tr></thead>
+      <tbody>${data.sites.map((site) => {
+        const stage = practiceSiteStage(site);
+        const link = site.sent?.published_url;
+        return `<tr>
+          <td><strong>${escapeHtml(site.practice_names.join(' · '))}</strong><small>${escapeHtml(site.website_domain || 'No website')}</small></td>
+          <td>${escapeHtml(topics.get(site.topic_id ?? '')?.topic_title ?? '—')}</td>
+          <td>${escapeHtml(practiceSiteStatus(site))}${link ? ` · <a href="${escapeHtml(link)}" target="_blank" rel="noopener">View on WordPress</a>` : ''}</td>
+          <td>${canMarkLive && stage === 'on_wordpress' ? `<button class="admin-text-button" type="button" data-practice-live="${escapeHtml(site.practice_id)}" data-topic-id="${escapeHtml(site.topic_id ?? '')}">Mark published</button>` : ''}</td>
+        </tr>`;
+      }).join('')}</tbody>
+    </table>` : ''}
     <div class="admin-practice-actions">
       ${canWrite ? `<button class="admin-secondary-button" type="button" data-practice-write>${anyWritten ? 'Write the articles again' : 'Write practice articles'}</button>` : ''}
-      <button class="admin-text-button" type="button" data-practice-list ${data.practices.length ? '' : 'disabled'}>Download practice list (CSV)</button>
+      <button class="admin-text-button" type="button" data-practice-list ${data.sites.length ? '' : 'disabled'}>Download practice list (CSV)</button>
       <button class="admin-text-button" type="button" data-practice-refresh>Refresh</button>
     </div>
     <p class="admin-practice-note" role="status">${escapeHtml(note)}</p>`;
@@ -947,6 +1122,43 @@ function renderPracticeArticles(campaignId: string, note = ''): void {
   panel.querySelector<HTMLButtonElement>('[data-practice-refresh]')?.addEventListener('click', () => void loadPracticeArticles(campaignId));
   for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-practice-download]')) {
     button.addEventListener('click', () => downloadPracticeArticle(campaignId, button.dataset.practiceDownload ?? ''));
+  }
+  for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-practice-send]')) {
+    button.addEventListener('click', () => void sendPracticeArticle(campaignId, button.dataset.practiceSend ?? '', button));
+  }
+  for (const button of panel.querySelectorAll<HTMLButtonElement>('[data-practice-live]')) {
+    button.addEventListener('click', () => void markPracticeArticleLive(campaignId, button.dataset.topicId ?? '', button.dataset.practiceLive ?? '', button));
+  }
+}
+
+async function sendPracticeArticle(campaignId: string, topicId: string, button: HTMLButtonElement): Promise<void> {
+  const data = practiceArticles.get(campaignId);
+  const topic = data?.topics.find((entry) => entry.topic_id === topicId);
+  if (!data || !topic) return;
+  const targets = practiceSendTargets(data, topic);
+  if (!targets.length) return;
+  const names = targets.map((site) => `• ${site.practice_names.join(' · ')}${site.sent ? ' (sends again; updates any post already there)' : ''}`).join('\n');
+  const confirmed = window.confirm(`Approve "${String(topic.metadata.h1 || topic.topic_title)}" and send it to WordPress for ${targets.length} website${targets.length === 1 ? '' : 's'}?\n\n${names}\n\nIt has no byline or doctor bio. Each post waits on WordPress until it is pushed live through Headless Hostman. Nothing is emailed.`);
+  if (!confirmed) return;
+  button.disabled = true;
+  try {
+    await postAdminCommand({ action: 'send_practice_article', campaign_id: campaignId, topic_id: topicId, practice_ids: targets.map((site) => site.practice_id) });
+    await loadPracticeArticles(campaignId, 'Sending to WordPress. Each website takes about a minute; refresh to check.');
+  } catch (error) {
+    button.disabled = false;
+    renderPracticeArticles(campaignId, friendlyCommandError(error));
+  }
+}
+
+async function markPracticeArticleLive(campaignId: string, topicId: string, practiceId: string, button: HTMLButtonElement): Promise<void> {
+  if (!window.confirm('Mark this practice article as published? Do this after it has been pushed live through Headless Hostman.')) return;
+  button.disabled = true;
+  try {
+    await postAdminCommand({ action: 'mark_practice_article_live', campaign_id: campaignId, topic_id: topicId, practice_id: practiceId });
+    await loadPracticeArticles(campaignId, 'Marked as published.');
+  } catch (error) {
+    button.disabled = false;
+    renderPracticeArticles(campaignId, friendlyCommandError(error));
   }
 }
 
@@ -990,7 +1202,7 @@ function downloadPracticeArticle(campaignId: string, topicId: string): void {
   const topic = data?.topics.find((entry) => entry.topic_id === topicId);
   if (!data || !topic || !topic.article_html) return;
   const field = (label: string, value: unknown) => `<dt>${escapeHtml(label)}</dt><dd>${escapeHtml(String(value ?? '') || '—')}</dd>`;
-  const practices = data.practices.filter((practice) => practice.topic_id === topicId).map((practice) => practice.practice_name ?? practice.practice_id);
+  const practices = data.sites.filter((site) => site.topic_id === topicId).map((site) => site.practice_names.join(' · '));
   const html = `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><title>${escapeHtml(String(topic.metadata.h1 ?? topic.topic_title))}</title>
 <style>body{font-family:system-ui,sans-serif;max-width:860px;margin:32px auto;padding:0 20px;line-height:1.55;color:#1d2a30}dt{font-weight:700;margin-top:10px}dd{margin:2px 0 0}textarea{width:100%;height:280px;font:12px/1.4 monospace}.box{border:1px solid #d5dee3;border-radius:8px;padding:6px 24px 20px;margin-top:12px}pre{white-space:pre-wrap;background:#f5f7f8;padding:16px;border-radius:8px}</style>
@@ -1014,13 +1226,14 @@ function downloadPracticeList(campaignId: string): void {
   const data = practiceArticles.get(campaignId);
   if (!data) return;
   const topics = new Map(data.topics.map((topic) => [topic.topic_id, topic]));
-  const header = ['Practice', 'Website', 'Assigned topic', 'Article status', 'Article title (H1)', 'SEO title', 'Slug', 'Meta description', 'Focus keyphrase', 'Featured image', 'Featured image alt text'];
+  const header = ['Practice', 'Website', 'Assigned topic', 'Article status', 'WordPress status', 'WordPress link', 'Article title (H1)', 'SEO title', 'Slug', 'Meta description', 'Focus keyphrase', 'Featured image', 'Featured image alt text'];
   const lines = [header.map(csvCell).join(',')];
-  for (const practice of data.practices) {
-    const topic = practice.topic_id ? topics.get(practice.topic_id) : undefined;
+  for (const site of data.sites) {
+    const topic = site.topic_id ? topics.get(site.topic_id) : undefined;
     lines.push([
-      practice.practice_name ?? practice.practice_id, practice.website_domain ?? '', topic?.topic_title ?? '',
-      topic?.generated_at ? 'Ready' : 'Not written yet', topic?.metadata.h1 ?? '', topic?.metadata.seo_title ?? '',
+      site.practice_names.join('; '), site.website_domain ?? '', topic?.topic_title ?? '',
+      topic?.generated_at ? 'Ready' : 'Not written yet', practiceSiteStatus(site), site.sent?.published_url ?? '',
+      topic?.metadata.h1 ?? '', topic?.metadata.seo_title ?? '',
       topic ? practiceSlug(topic) : '', topic?.metadata.meta_description ?? '', topic?.metadata.focus_keyphrase ?? '',
       topic?.featured_image_source_url ?? '', topic?.featured_image_alt_text ?? '',
     ].map(csvCell).join(','));
@@ -1123,15 +1336,18 @@ async function exportInterviewLinks(button: HTMLButtonElement): Promise<void> {
 async function downloadCampaignStatusCsv(button: HTMLButtonElement): Promise<void> {
   const campaignId = button.dataset.exportCampaign ?? '';
   if (!campaignId) return;
+  // "final": one row per practice with the article published for its website this month; otherwise the status roster.
+  const final = button.dataset.exportKind === 'final';
+  const label = final ? 'Final campaign CSV' : 'Campaign status CSV';
   const originalText = button.textContent || 'Download status CSV';
   button.disabled = true;
   button.textContent = 'Preparing CSV…';
   setCampaignMessage('');
   try {
-    const response = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/status.csv`, { headers: { Accept: 'text/csv' } });
+    const response = await fetch(`/api/admin/campaigns/${encodeURIComponent(campaignId)}/${final ? 'final' : 'status'}.csv`, { headers: { Accept: 'text/csv' } });
     if (!response.ok) {
       const raw = await response.text();
-      let message = 'The campaign status CSV could not be downloaded.';
+      let message = `The ${label.toLowerCase()} could not be downloaded.`;
       try {
         const body = JSON.parse(raw) as ApiError;
         message = body.message || message;
@@ -1144,14 +1360,14 @@ async function downloadCampaignStatusCsv(button: HTMLButtonElement): Promise<voi
     const objectUrl = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = objectUrl;
-    link.download = `aac-campaign-status-${campaignId.replace(/[^A-Za-z0-9_-]/g, '_')}.csv`;
+    link.download = `aac-campaign-${final ? 'final' : 'status'}-${campaignId.replace(/[^A-Za-z0-9_-]/g, '_')}.csv`;
     document.body.appendChild(link);
     link.click();
     link.remove();
     window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
-    setCampaignMessage('Campaign status CSV downloaded.');
+    setCampaignMessage(`${label} downloaded.`);
   } catch (error) {
-    setCampaignMessage(error instanceof Error ? error.message : 'The campaign status CSV could not be downloaded.');
+    setCampaignMessage(error instanceof Error ? error.message : `The ${label.toLowerCase()} could not be downloaded.`);
   } finally {
     button.disabled = false;
     button.textContent = originalText;
@@ -1890,6 +2106,9 @@ type NextStepAction = {
   action: 'generate_article' | 'approve_for_doctor' | 'approve_for_marketing' | 'mark_live_on_website';
   // A saved interview on a topic the practice already has: it needs its own slug and hero image before drafting.
   needsOwnSlugAndImage?: boolean;
+  // Another article for the same website is in the campaign: explained above the form, and sending needs an extra
+  // confirmation that this one is not a duplicate.
+  duplicateWarning?: string;
   reasonRequired?: boolean;
   title: string;
   description: string;
@@ -1926,10 +2145,32 @@ function nextStepAction(detail: WorkItemDetail, enabledActions: string[]): { act
       success: 'Marked as published.',
     });
   }
+  const queued = (adminData?.overview.work_queue ?? []).find((entry) => entry.article_id && entry.article_id === item.article_id);
+  const duplicateWarning = queued && isPossibleDuplicate(queued) ? duplicateNotice(queued) : '';
+  // Approved, but it never reached WordPress: held back as a possible duplicate, or the send did not finish.
+  const approvedAt = Date.parse(String(item.marketing_approved_at ?? '').replace(' UTC', 'Z').replace(' ', 'T')) || 0;
+  if (item.article_id && item.require_marketing_approval && !m.onWordPress && m.articleStatus === 'MARKETING_APPROVED'
+    && (duplicateWarning || (approvedAt && Date.now() - approvedAt > 30 * 60_000))) {
+    return offer({
+      action: 'approve_for_marketing',
+      duplicateWarning,
+      title: 'Send to WordPress',
+      description: duplicateWarning
+        ? 'Marketing approved this article, but it was held back from WordPress because another article for the same website is in this campaign.'
+        : 'Marketing approved this article, but it has not reached WordPress. Send it again. Your name, reason, and the time are recorded.',
+      reasonLabel: 'Why should this article go to WordPress now?',
+      reasonPlaceholder: 'Chosen over the other article for this website because…',
+      confirmation: 'I confirm this exact article version is approved to go to WordPress.',
+      button: 'Send to WordPress',
+      pending: 'Sending to WordPress…',
+      success: 'Sent to WordPress.',
+    });
+  }
   if (item.article_id && m.doctorApproved && !m.marketingApproved && item.require_marketing_approval
     && /^(DOCTOR_APPROVED|DOCTOR_AUTO_APPROVED|MARKETING_REVIEW)$/.test(m.articleStatus)) {
     return offer({
       action: 'approve_for_marketing',
+      duplicateWarning,
       title: 'Approve for marketing and send to WordPress',
       description: 'Sends this exact article version to WordPress now instead of waiting for the marketing review link. If nobody responds, it is approved automatically 24 hours after the review was requested. Your name, reason, and the time are recorded.',
       reasonLabel: 'Why is this article approved without the marketing review link?',
@@ -2291,6 +2532,7 @@ function nextStepPanel(detail: WorkItemDetail, enabledActions: string[]): string
     <section class="admin-action-hook is-enabled">
       <strong>Push to the next step: ${escapeHtml(action.title)}</strong>
       <p>${escapeHtml(action.description)}</p>
+      ${action.duplicateWarning ? `<div class="admin-duplicate-notice" role="note">${action.duplicateWarning}</div>` : ''}
       <form id="admin-next-step-form" data-action="${escapeHtml(action.action)}">
         ${action.needsOwnSlugAndImage ? `
         <label>New WordPress URL slug<input name="wordpress_slug" required maxlength="${WORDPRESS_SLUG_MAX_LENGTH}" pattern="[a-z0-9]+(-[a-z0-9]+)*" autocomplete="off" spellcheck="false" placeholder="Example: oral-health-routine-habits" /><small>Lowercase letters, numbers, and hyphens. Must differ from the topic\u2019s slug.</small></label>
@@ -2298,6 +2540,7 @@ function nextStepPanel(detail: WorkItemDetail, enabledActions: string[]): string
         <label>Hero image alt text<input name="featured_image_alt_text" required minlength="8" /></label>` : ''}
         <label>${escapeHtml(action.reasonLabel)}<textarea name="reason" ${/^approve_for_/.test(action.action) ? 'required minlength="12"' : ''} rows="3" placeholder="${escapeHtml(action.reasonPlaceholder)}"></textarea></label>
         <label class="admin-confirm-check"><input name="confirmation" type="checkbox" required /> ${escapeHtml(action.confirmation)}</label>
+        ${action.duplicateWarning ? '<label class="admin-confirm-check"><input name="allow_duplicate" type="checkbox" required /> This is not a duplicate: send it to WordPress even though another article for this website is in the campaign.</label>' : ''}
         <button class="admin-primary-button" type="submit">${escapeHtml(action.button)}</button>
         <p class="admin-form-message" id="next-step-form-message" role="status"></p>
       </form>
@@ -2523,7 +2766,8 @@ async function submitNextStep(event: SubmitEvent, detail: WorkItemDetail, enable
     await postAdminCommand(action.action === 'generate_article'
       ? { action: action.action, interview_id: item.interview_id, campaign_id: item.campaign_id, doctor_id: item.doctor_id, reason: String(data.get('reason') ?? '').trim(), ...ownSlugAndImage }
       : { action: action.action, article_id: item.article_id, campaign_id: item.campaign_id, doctor_id: item.doctor_id,
-        expected_status: item.article_status, expected_version: item.current_version, reason: String(data.get('reason') ?? '').trim() });
+        expected_status: item.article_status, expected_version: item.current_version, reason: String(data.get('reason') ?? '').trim(),
+        ...(action.duplicateWarning && data.get('allow_duplicate') ? { allow_duplicate: true } : {}) });
     if (message) message.textContent = action.success;
     await initializeAdmin();
   } catch (error) {

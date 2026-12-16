@@ -303,6 +303,11 @@
 .admin-practice-topics li span { color: #4c5a61; }
 .admin-practice-topics li small { color: #79858b; }
 .admin-practice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.admin-practice-topics li div.admin-practice-topic-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 6px 10px; }
+.admin-practice-sites { width: 100%; margin: 4px 0 12px; border-collapse: collapse; font-size: 12px; }
+.admin-practice-sites th { padding: 6px 8px; color: #79858b; font-size: 11px; text-align: left; text-transform: uppercase; letter-spacing: 0.04em; border-bottom: 1px solid #e2e8ec; }
+.admin-practice-sites td { padding: 8px; vertical-align: top; border-bottom: 1px solid #eef2f4; color: #4c5a61; }
+.admin-practice-sites td small { display: block; color: #79858b; }
 .admin-issue-count { color: #a13d34; }
 .admin-clear { color: #577d36; }
 
@@ -750,5 +755,9 @@
 
 .admin-flag-stalled { color: #8a2c0d; background: #fde4d6; }
 .admin-flag-held { color: #4b2a7a; background: #ece4f7; }
+.admin-flag-duplicate { color: #7a1f1f; background: #fbdede; font-weight: 700; }
+.admin-duplicate-notice { margin: 12px 0; padding: 12px 14px; border: 1px solid #f0b4b4; border-radius: 8px; background: #fff5f5; color: #5c1d1d; font-size: 12px; line-height: 1.5; }
+.admin-duplicate-notice p { margin: 6px 0 0; color: #5c1d1d; }
+.admin-duplicate-notice ul { margin: 6px 0 0; padding-left: 18px; }
 .admin-roster-notice { margin: 0 0 18px; }
 .admin-roster-notice ul { margin: 8px 0 0; padding-left: 18px; color: #5f4a20; font-size: 12px; line-height: 1.5; }

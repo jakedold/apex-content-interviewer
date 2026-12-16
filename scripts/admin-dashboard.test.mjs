@@ -14,7 +14,7 @@ test('campaign CSV is a read-only GET endpoint behind the admin handler', () => 
   assert.match(admin, /export async function handleAdminCampaignStatusCsv/);
   assert.match(admin, /Content-Disposition/);
   assert.ok(admin.includes("if (/^[=+\\-@\\t\\r]/.test(text))"));
-  assert.match(client, /\/status\.csv/);
+  assert.match(client, /\$\{final \? 'final' : 'status'\}\.csv/);
 });
 
 test('campaign CSV query avoids the reserved BigQuery keyword ROWS as an alias', () => {
@@ -195,7 +195,7 @@ test('several articles can be moved to their next step at once, one audited comm
   assert.match(client, /function queueNextStep\(item: WorkItem\): QueueStep \| null/);
   assert.match(client, /if \(item\.archived\) step = null;/);
   assert.match(client, /item\.status === 'DOCTOR_REVIEW_PENDING'\) step = 'approve_for_doctor'/);
-  assert.match(client, /\(DOCTOR_APPROVED\|DOCTOR_AUTO_APPROVED\|MARKETING_REVIEW\)\$\/\.test\(item\.status\)\) step = 'approve_for_marketing'/);
+  assert.match(client, /\(DOCTOR_APPROVED\|DOCTOR_AUTO_APPROVED\|MARKETING_REVIEW\)\$\/\.test\(item\.status\)\) step = isPossibleDuplicate\(item\) \? null : 'approve_for_marketing'/);
   assert.match(client, /isReadyToPush\(item\) && !isHeld\(item\)\) step = 'mark_live_on_website'/);
   assert.match(client, /data-item-select=/);
   assert.match(client, /id="admin-item-select-all"/);
@@ -262,7 +262,7 @@ test('marketing reviews nobody answers are auto-approved after 24 hours, within 
 test('the work queue has a filter for every stage, defaults to active items, and pages long lists', () => {
   const filters = client.match(/const QUEUE_FILTERS[\s\S]*?\n\];/)[0];
   const keys = [...filters.matchAll(/^\s*\['([a-z_]+)', '([^']+)'/gm)].map((match) => match[2]);
-  assert.deepEqual(keys, ['Active', 'Awaiting interview', 'Doctor review', 'Marketing review', 'On hold', 'Ready to push', 'Auto-approved', 'Published', 'Needs attention', 'Archived', 'All']);
+  assert.deepEqual(keys, ['Active', 'Awaiting interview', 'Doctor review', 'Marketing review', 'On hold', 'Possible duplicates', 'Ready to push', 'Auto-approved', 'Published', 'Needs attention', 'Archived', 'All']);
   assert.match(client, /let queueFilter = 'active';/);
   // Active leaves out doctors who have not responded yet and finished (published) items.
   assert.match(filters, /\['active', 'Active', \(item\) => !item\.archived && !isHeld\(item\) && !\['invited', 'published', 'on_hold'\]\.includes\(queueStage\(item\)\)\]/);
@@ -599,7 +599,9 @@ test('one article per practice per campaign: a later doctor\'s interview is held
   const w6 = JSON.parse(read('n8n/06-generate-article.json'));
   const n6 = (name) => w6.nodes.find((entry) => entry.name === name);
   const load = n6('Load Next Completed Interview').parameters;
-  assert.match(load.sqlQuery, /QUALIFY ROW_NUMBER\(\) OVER \(PARTITION BY i2\.campaign_id, d2\.practice_id ORDER BY i2\.completed_at, i2\.interview_id\) = 1/);
+  // Locations that share a website (and so a blog page) count as one practice.
+  assert.match(load.sqlQuery, /QUALIFY ROW_NUMBER\(\) OVER \(PARTITION BY i2\.campaign_id, COALESCE\(NULLIF\(REGEXP_EXTRACT\(LOWER\(TRIM\(p2\.website_domain\)\)[^\n]*ORDER BY i2\.completed_at, i2\.interview_id\) = 1/);
+  assert.match(load.sqlQuery, /first_done\.site_key = COALESCE\(NULLIF\(REGEXP_EXTRACT\(LOWER\(TRIM\(p\.website_domain\)\)/);
   assert.match(load.sqlQuery, /first_done\.doctor_id != i\.doctor_id/);
   assert.match(load.sqlQuery, /@allow_practice_duplicate = 'true' OR p\.practice_id = 'practice_test_001'/, 'the shared test practice is exempt');
   assert.ok(load.options.queryParameters.namedParameters.some((param) => param.name === 'allow_practice_duplicate'));
@@ -777,7 +779,7 @@ test('interview links can be exported for doctors still to interview, without se
   const sql = router.nodes.find((node) => node.name === 'Create Links for Export').parameters.sqlQuery;
   assert.match(sql, /interview deadline has passed/);
   assert.match(sql, /r'\\S\+'\)\) >= 300\)/, 'doctors with a 300+ word interview are left out');
-  assert.match(sql, /d\.practice_id = 'practice_test_001' OR d\.practice_id NOT IN/, 'practices already covered are left out');
+  assert.match(sql, /d\.practice_id = 'practice_test_001' OR COALESCE\(COALESCE\(NULLIF\(REGEXP_EXTRACT\(LOWER\(TRIM\(p\.website_domain\)\)[\s\S]*?NOT IN/, 'practices (and locations sharing their website) already covered are left out');
   assert.match(sql, /'work_item\.archived'/, 'archived rows are left out');
   assert.match(sql, /INSERT INTO `[^`]+\.interview_links`/);
   assert.doesNotMatch(sql, /SET status = 'SUPERSEDED'/, 'earlier links keep working');
@@ -822,11 +824,11 @@ test('articles can be held for a future month and released, through the audited 
   // Held items are listed under "On hold" (sorted by practice), not under Active or Ready to push.
   assert.match(client, /\['on_hold', 'On hold', \(item\) => !item\.archived && \(queueStage\(item\) === 'on_hold' \|\| isHeld\(item\)\)\]/);
   assert.match(client, /\['ready', 'Ready to push', \(item\) => !item\.archived && !isHeld\(item\) &&/);
-  assert.match(client, /if \(queueFilter === 'on_hold'\) \{/);
+  assert.match(client, /if \(queueFilter === 'on_hold' \|\| queueFilter === 'duplicates'\) \{/);
   assert.match(client, /data-bulk-action="hold"/);
   assert.match(client, /data-bulk-action="release"/);
   assert.match(client, /id="admin-hold-form"/);
-  assert.match(client, /articles at this practice this campaign/);
+  assert.match(client, /articles on this practice's website this campaign/);
 
   const source = router.nodes.find((node) => node.name === 'Validate and Normalize Command').parameters.jsCode;
   const run = (body) => new Function('$json', source)({ body: { actor_email: 'admin@apexdp.com', idempotency_key: 'abcdefghijklmnop1234', campaign_id: 'campaign_1', doctor_id: 'doctor_1', ...body } });

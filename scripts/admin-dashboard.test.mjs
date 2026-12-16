@@ -195,7 +195,7 @@ test('several articles can be moved to their next step at once, one audited comm
   assert.match(client, /function queueNextStep\(item: WorkItem\): QueueStep \| null/);
   assert.match(client, /if \(item\.archived\) step = null;/);
   assert.match(client, /item\.status === 'DOCTOR_REVIEW_PENDING'\) step = 'approve_for_doctor'/);
-  assert.match(client, /\(DOCTOR_APPROVED\|DOCTOR_AUTO_APPROVED\|MARKETING_REVIEW\)\$\/\.test\(item\.status\)\) step = 'approve_for_marketing'/);
+  assert.match(client, /\(DOCTOR_APPROVED\|DOCTOR_AUTO_APPROVED\|MARKETING_REVIEW\)\$\/\.test\(item\.status\)\) step = isPossibleDuplicate\(item\) \? null : 'approve_for_marketing'/);
   assert.match(client, /isReadyToPush\(item\) && !isHeld\(item\)\) step = 'mark_live_on_website'/);
   assert.match(client, /data-item-select=/);
   assert.match(client, /id="admin-item-select-all"/);
@@ -262,7 +262,7 @@ test('marketing reviews nobody answers are auto-approved after 24 hours, within 
 test('the work queue has a filter for every stage, defaults to active items, and pages long lists', () => {
   const filters = client.match(/const QUEUE_FILTERS[\s\S]*?\n\];/)[0];
   const keys = [...filters.matchAll(/^\s*\['([a-z_]+)', '([^']+)'/gm)].map((match) => match[2]);
-  assert.deepEqual(keys, ['Active', 'Awaiting interview', 'Doctor review', 'Marketing review', 'On hold', 'Ready to push', 'Auto-approved', 'Published', 'Needs attention', 'Archived', 'All']);
+  assert.deepEqual(keys, ['Active', 'Awaiting interview', 'Doctor review', 'Marketing review', 'On hold', 'Possible duplicates', 'Ready to push', 'Auto-approved', 'Published', 'Needs attention', 'Archived', 'All']);
   assert.match(client, /let queueFilter = 'active';/);
   // Active leaves out doctors who have not responded yet and finished (published) items.
   assert.match(filters, /\['active', 'Active', \(item\) => !item\.archived && !isHeld\(item\) && !\['invited', 'published', 'on_hold'\]\.includes\(queueStage\(item\)\)\]/);
@@ -824,7 +824,7 @@ test('articles can be held for a future month and released, through the audited 
   // Held items are listed under "On hold" (sorted by practice), not under Active or Ready to push.
   assert.match(client, /\['on_hold', 'On hold', \(item\) => !item\.archived && \(queueStage\(item\) === 'on_hold' \|\| isHeld\(item\)\)\]/);
   assert.match(client, /\['ready', 'Ready to push', \(item\) => !item\.archived && !isHeld\(item\) &&/);
-  assert.match(client, /if \(queueFilter === 'on_hold'\) \{/);
+  assert.match(client, /if \(queueFilter === 'on_hold' \|\| queueFilter === 'duplicates'\) \{/);
   assert.match(client, /data-bulk-action="hold"/);
   assert.match(client, /data-bulk-action="release"/);
   assert.match(client, /id="admin-hold-form"/);

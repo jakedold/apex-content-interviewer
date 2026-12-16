@@ -212,6 +212,15 @@ live_articles AS (
     AND e.event_timestamp > COALESCE(r.resent_at, TIMESTAMP '1970-01-01')
   GROUP BY e.entity_id
 ),
+${siteRivalsSql(table)},
+-- Earlier articles each doctor had published on each website in other campaigns, so the recommendation among competing
+-- articles can favor a doctor the website has not featured yet. (Only articles sent through this app are known.)
+site_doctor_history AS (
+  SELECT c.campaign_id, h.site_key, h.doctor_id, COUNT(*) AS article_count, MAX(h.published_at) AS last_published_at
+  FROM ${table('campaigns')} c
+  JOIN site_article_rows h ON h.campaign_id != c.campaign_id AND h.status = 'PUBLISHED'
+  GROUP BY c.campaign_id, h.site_key, h.doctor_id
+),
 queue_rows AS (
   SELECT CONCAT(cd.campaign_id, ':', cd.doctor_id, IF(i.interview_id IS NULL, '', CONCAT(':', i.interview_id))) AS work_item_id,
     cd.campaign_id, c.campaign_name, cd.doctor_id, d.doctor_name, d.credentials,
@@ -219,6 +228,12 @@ queue_rows AS (
     COALESCE(i.interview_id, '') AS interview_id,
     -- Interview length; under 300 words is too short to write an article (the same minimum the draft step enforces).
     IF(i.interview_id IS NULL, NULL, ARRAY_LENGTH(REGEXP_EXTRACT_ALL(TRIM(COALESCE(i.transcript, '')), r'\\S+'))) AS transcript_words,
+    i.completed_at AS interview_completed_at,
+    -- Other articles competing for the same website this campaign, and whether an administrator cleared this one to send anyway.
+    COALESCE(sr.rival_count, 0) AS site_rival_count,
+    dc.article_id IS NOT NULL AS duplicate_cleared,
+    COALESCE(sh.article_count, 0) AS doctor_site_articles,
+    sh.last_published_at AS doctor_site_last_published_at,
     COALESCE(t.topic_title, 'Topic not selected') AS topic_title,
     COALESCE(a.status, i.status, cd.status) AS status,
     COALESCE(a.published_url, '') AS published_url,
@@ -253,6 +268,9 @@ queue_rows AS (
   LEFT JOIN ${table('campaign_topics')} t ON t.topic_id = i.topic_id
   LEFT JOIN interview_articles a ON a.join_key = COALESCE(i.interview_id, CONCAT('no-interview:', cd.campaign_id, ':', cd.doctor_id))
   LEFT JOIN live_articles la ON la.entity_id = a.article_id
+  LEFT JOIN site_rivals sr ON sr.article_id = a.article_id
+  LEFT JOIN duplicate_cleared dc ON dc.article_id = a.article_id
+  LEFT JOIN site_doctor_history sh ON sh.campaign_id = cd.campaign_id AND sh.site_key = ${siteKeySql('p')} AND sh.doctor_id = cd.doctor_id
   LEFT JOIN queue_archive wa ON wa.work_item_id = CONCAT(cd.campaign_id, ':', cd.doctor_id, IF(i.interview_id IS NULL, '', CONCAT(':', i.interview_id)))
   LEFT JOIN work_item_hold wh ON wh.entity_id = CONCAT(cd.campaign_id, ':', cd.doctor_id, ':', i.interview_id)
   -- Articles on WordPress stay in the queue until the team marks them live (pushed through Headless Hostman), then
@@ -822,6 +840,47 @@ export async function handleAdminCampaignFinalCsv(request: Request, env: Env, ca
 // the scheme, "www." or path. A practice with no website stands alone.
 function siteKeySql(alias: string): string {
   return `COALESCE(NULLIF(REGEXP_EXTRACT(LOWER(TRIM(${alias}.website_domain)), r'^(?:https?://)?(?:www\\.)?([^/?#:]+)'), ''), ${alias}.practice_id)`;
+}
+
+// Possible duplicates: articles for the same practice website in the same campaign. Locations that share a website share
+// a blog page, so only one article a month should reach WordPress for it (removing one afterwards is a lot of work and
+// breaks the slug). An article "competes" unless it is archived, "Do not use", rejected, failed, or held for a future
+// month. Its own hold does not matter: a held article released later still competes with the one already sent. The
+// shared test practice is exempt. The same rules guard the WordPress workflows (15, 21, 24 in n8n/).
+function siteRivalsSql(table: (name: string) => string): string {
+  return `site_article_rows AS (
+  SELECT a.article_id, a.campaign_id, a.doctor_id, a.interview_id, a.practice_id, a.status, a.published_at, ${siteKeySql('sp')} AS site_key
+  FROM (SELECT * FROM ${table('articles')} WHERE TRUE
+    QUALIFY ROW_NUMBER() OVER (PARTITION BY COALESCE(interview_id, article_id) ORDER BY created_at DESC, article_id DESC) = 1) a
+  JOIN ${table('practices')} sp ON sp.practice_id = a.practice_id
+  WHERE a.practice_id != 'practice_test_001'
+), site_work_decisions AS (
+  SELECT entity_id, event_type, event_timestamp FROM ${table('workflow_events')}
+  WHERE entity_type = 'work_item' AND event_type IN ('work_item.archived', 'work_item.restored')
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_timestamp DESC) = 1
+), site_work_holds AS (
+  SELECT entity_id, event_type FROM ${table('workflow_events')}
+  WHERE entity_type = 'work_item' AND event_type IN ('work_item.held', 'work_item.released')
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY entity_id ORDER BY event_timestamp DESC) = 1
+), site_active_articles AS (
+  SELECT s.* FROM site_article_rows s
+  LEFT JOIN site_work_decisions w1 ON w1.entity_id = CONCAT(s.campaign_id, ':', s.doctor_id)
+  LEFT JOIN site_work_decisions w2 ON w2.entity_id = CONCAT(s.campaign_id, ':', s.doctor_id, ':', s.interview_id)
+  LEFT JOIN site_work_holds h ON h.entity_id = CONCAT(s.campaign_id, ':', s.doctor_id, ':', s.interview_id)
+  WHERE s.status NOT IN ('DO_NOT_USE', 'REJECTED') AND NOT REGEXP_CONTAINS(s.status, r'FAILED')
+    AND COALESCE(IF(COALESCE(w2.event_timestamp, TIMESTAMP '1970-01-01') >= COALESCE(w1.event_timestamp, TIMESTAMP '1970-01-01'),
+      w2.event_type, w1.event_type), '') != 'work_item.archived'
+    AND COALESCE(h.event_type, '') != 'work_item.held'
+), site_rivals AS (
+  SELECT x.article_id, COUNT(*) AS rival_count
+  FROM site_article_rows x
+  JOIN site_active_articles r ON r.campaign_id = x.campaign_id AND r.site_key = x.site_key AND r.article_id != x.article_id
+  GROUP BY x.article_id
+), duplicate_cleared AS (
+  -- An administrator confirmed this article is not a duplicate (for example a held article sent in a later month).
+  SELECT DISTINCT entity_id AS article_id FROM ${table('workflow_events')}
+  WHERE entity_type = 'article' AND event_type = 'article.duplicate_cleared'
+)`;
 }
 
 function wordpressReadySql(alias: string): string {

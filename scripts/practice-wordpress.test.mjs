@@ -36,7 +36,7 @@ test('locations that share a website count as one practice wherever one article 
   assert.match(sql(JSON.parse(read('n8n/06-generate-article.json')), 'Find Colleagues to Notify'), /p0\.practice_id = @practice_id/);
   assert.match(admin, /function siteKeySql/);
   assert.match(admin, /site_key NOT IN \(SELECT site_key FROM participating\)/);
-  assert.match(client, /entry\.site_key \|\| entry\.practice_name/);
+  assert.match(client, /item\.site_key \|\| item\.practice_name/);
 });
 
 test('workflow 28 publishes a practice article with workflow 15\'s steps, without a doctor bio, and records it', () => {

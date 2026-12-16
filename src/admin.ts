@@ -85,6 +85,14 @@ type WorkItem = {
   hold_note?: string | null;
   held_at?: string | null;
   interview_id?: string;
+  interview_completed_at?: string | null;
+  // Possible duplicate: other articles competing for the same website in this campaign (not archived, "Do not use",
+  // failed, or held), and whether an administrator confirmed this one is not a duplicate.
+  site_rival_count?: number | null;
+  duplicate_cleared?: boolean;
+  // Articles this doctor had published on this website in earlier campaigns (sent through this app).
+  doctor_site_articles?: number | null;
+  doctor_site_last_published_at?: string | null;
 };
 
 type WorkflowEvent = {
@@ -422,6 +430,8 @@ const QUEUE_FILTERS: Array<[string, string, (item: WorkItem) => boolean]> = [
   ['marketing_review', 'Marketing review', (item) => !item.archived && queueStage(item) === 'marketing_review'],
   // Saved interviews (a colleague already recorded the practice's article) and articles held for a future month.
   ['on_hold', 'On hold', (item) => !item.archived && (queueStage(item) === 'on_hold' || isHeld(item))],
+  // More than one article for the same practice website this campaign: pick one before it goes to WordPress.
+  ['duplicates', 'Possible duplicates', (item) => isPossibleDuplicate(item) || (!item.archived && siteCompetitors(item).some(isPossibleDuplicate))],
   ['ready', 'Ready to push', (item) => !item.archived && !isHeld(item) && ['sending', 'ready_to_push'].includes(queueStage(item))],
   // Approved automatically because nobody responded in time: give these a closer look before they are pushed live.
   ['auto_approved', 'Auto-approved', (item) => !item.archived && !item.live_on_website && Boolean(item.doctor_auto_approved || item.marketing_auto_approved)],
@@ -462,20 +472,113 @@ function filteredQueue(): WorkItem[] {
     return matches(item) && (!needle || haystack.includes(needle));
   });
   // "On hold" is reviewed practice by practice (for example at the end of each month), so it is sorted by practice.
-  if (queueFilter === 'on_hold') {
+  if (queueFilter === 'on_hold' || queueFilter === 'duplicates') {
     const key = (item: WorkItem) => [item.practice_name || '~', item.campaign_name, item.doctor_name].join('\u0000').toLowerCase();
     items.sort((a, b) => key(a).localeCompare(key(b)));
   }
   return items;
 }
 
-// How many articles a practice's website has in one campaign (leaving out archived ones), so doctors at the same
-// practice, or at locations sharing its website and blog page, competing for the month are easy to spot.
-function practiceArticleCount(item: WorkItem): number {
-  const key = (entry: WorkItem) => entry.site_key || entry.practice_name || '';
-  if (!key(item)) return 0;
-  return (adminData?.overview.work_queue ?? []).filter((other) => other.campaign_id === item.campaign_id
-    && key(other) === key(item) && !other.archived && Boolean(other.article_id)).length;
+// Possible duplicates. Locations that share a website share one blog page, so only one article a month should reach
+// WordPress for it: taking one down afterwards is a lot of work and breaks the slug. Articles compete unless archived,
+// "Do not use", rejected, failed, or held for a future month. The WordPress workflows refuse to send a competing article
+// until the team archives the others or confirms it is not a duplicate (the same rules, in the overview query).
+function siteKey(item: WorkItem): string {
+  return item.site_key || item.practice_name || '';
+}
+
+function isCompeting(item: WorkItem): boolean {
+  const status = String(item.status || '').toUpperCase();
+  return Boolean(item.article_id) && !item.archived && !isHeld(item)
+    && !/^(DO_NOT_USE|REJECTED)$/.test(status) && !/FAILED/.test(status);
+}
+
+// The other articles competing with this one for its website this campaign (the item itself is left out).
+function siteCompetitors(item: WorkItem): WorkItem[] {
+  if (!siteKey(item) || !item.article_id) return [];
+  return (adminData?.overview.work_queue ?? []).filter((other) => other.work_item_id !== item.work_item_id
+    && other.campaign_id === item.campaign_id && siteKey(other) === siteKey(item) && isCompeting(other));
+}
+
+function isOnWordPress(item: WorkItem): boolean {
+  return String(item.status || '').toUpperCase() === 'PUBLISHED' || Boolean(item.published_url);
+}
+
+// Not yet on WordPress, competing with another article for the website, and not cleared by an administrator.
+function isPossibleDuplicate(item: WorkItem): boolean {
+  if (!item.article_id || item.archived || item.duplicate_cleared || isOnWordPress(item)) return false;
+  const status = String(item.status || '').toUpperCase();
+  if (/^(DO_NOT_USE|REJECTED)$/.test(status) || /FAILED/.test(status)) return false;
+  return Number(item.site_rival_count ?? 0) > 0 || siteCompetitors(item).length > 0;
+}
+
+function doctorLabel(item: WorkItem): string {
+  return [item.doctor_name, item.credentials].filter(Boolean).join(', ');
+}
+
+// Which article to move forward with, among the articles competing for one website this campaign:
+//   1. one already on WordPress (it is the website's article this month);
+//   2. a doctor the website has not featured before (or featured longest ago), so a different doctor is featured;
+//   3. the clearly fuller interview (at least 25% more words), as the article with more to offer;
+//   4. the doctor who completed the interview first.
+// Only articles sent through this app are known; posts added to a website by hand are not.
+type DuplicateRecommendation = { item: WorkItem; reason: string };
+function duplicateRecommendation(item: WorkItem): DuplicateRecommendation | null {
+  const group = [item, ...siteCompetitors(item)];
+  if (group.length < 2) return null;
+  const onWordPress = group.find(isOnWordPress);
+  if (onWordPress) return { item: onWordPress, reason: 'it is already on WordPress for this website' };
+  const time = (value?: string | null) => (value ? Date.parse(String(value).replace(' UTC', 'Z').replace(' ', 'T')) || 0 : 0);
+  const featured = (entry: WorkItem) => Number(entry.doctor_site_articles ?? 0) > 0;
+  const words = (entry: WorkItem) => Number(entry.transcript_words ?? 0);
+  const completed = (entry: WorkItem) => time(entry.interview_completed_at) || Number.MAX_SAFE_INTEGER;
+  // Returns the better of two articles and why it won.
+  const better = (a: WorkItem, b: WorkItem): [WorkItem, string] => {
+    if (featured(a) !== featured(b)) {
+      const pick = featured(a) ? b : a;
+      return [pick, `${pick.doctor_name || 'This doctor'} has not had an article on this website yet`];
+    }
+    if (featured(a) && time(a.doctor_site_last_published_at) !== time(b.doctor_site_last_published_at)) {
+      const pick = time(a.doctor_site_last_published_at) < time(b.doctor_site_last_published_at) ? a : b;
+      return [pick, `${pick.doctor_name || 'This doctor'} was featured on this website longest ago`];
+    }
+    const [longer, shorter] = words(a) >= words(b) ? [a, b] : [b, a];
+    if (words(longer) >= Math.max(1, words(shorter)) * 1.25) {
+      return [longer, `the interview is fuller (${words(longer).toLocaleString()} words vs ${words(shorter).toLocaleString()})`];
+    }
+    const pick = completed(a) <= completed(b) ? a : b;
+    return [pick, `${pick.doctor_name || 'This doctor'} completed the interview first`];
+  };
+  let best = group[0];
+  for (const entry of group.slice(1)) best = better(best, entry)[0];
+  // Explain the pick against the strongest other article.
+  const others = group.filter((entry) => entry !== best);
+  let runnerUp = others[0];
+  for (const entry of others.slice(1)) runnerUp = better(runnerUp, entry)[0];
+  const reason = better(best, runnerUp)[1];
+  return { item: best, reason };
+}
+
+// The article view's explanation of a possible duplicate (HTML): the competing articles and the recommendation.
+function duplicateNotice(item: WorkItem): string {
+  const others = siteCompetitors(item);
+  const count = Math.max(others.length, Number(item.site_rival_count ?? 0));
+  const pick = duplicateRecommendation(item);
+  const describe = (entry: WorkItem) => {
+    const history = Number(entry.doctor_site_articles ?? 0) > 0
+      ? `${entry.doctor_site_articles} earlier article${Number(entry.doctor_site_articles) === 1 ? '' : 's'} on this website`
+      : 'no earlier articles on this website';
+    const words = typeof entry.transcript_words === 'number' ? `${entry.transcript_words.toLocaleString()}-word interview` : '';
+    const done = entry.interview_completed_at ? `completed ${formatDate(entry.interview_completed_at)}` : '';
+    return `<li><strong>${escapeHtml(doctorLabel(entry))}</strong>${entry.work_item_id === item.work_item_id ? ' (this article)' : ''}: ${escapeHtml([titleCase(entry.status || ''), words, done, history].filter(Boolean).join(' · '))}</li>`;
+  };
+  const advice = pick
+    ? pick.item.work_item_id === item.work_item_id
+      ? `<p><strong>Recommended: move forward with this article</strong>, because ${escapeHtml(pick.reason)}. Archive the other${others.length === 1 ? '' : 's'} or mark ${others.length === 1 ? 'it' : 'them'} “Do not use” (or hold for a future month), then send this one.</p>`
+      : `<p><strong>Recommended: ${escapeHtml(doctorLabel(pick.item))}’s article instead</strong>, because ${escapeHtml(pick.reason)}. Consider archiving this one, marking it “Do not use”, or holding it for a future month.</p>`
+    : '';
+  return `<strong>Possible duplicate</strong><p>This practice’s website (shared by any locations with the same website) has ${count} other article${count === 1 ? '' : 's'} in this campaign. Only one should go to WordPress.</p>
+    ${others.length ? `<ul>${[item, ...others].map(describe).join('')}</ul>` : ''}${advice}`;
 }
 
 type QueueStep = 'generate_article' | 'approve_for_doctor' | 'approve_for_marketing' | 'mark_live_on_website';
@@ -499,7 +602,8 @@ function queueNextStep(item: WorkItem): QueueStep | null {
   // A too-short interview has no next step here; resend the interview link from the article view.
   else if (!item.article_id || !item.current_version) step = null;
   else if (item.status === 'DOCTOR_REVIEW_PENDING') step = 'approve_for_doctor';
-  else if (item.require_marketing_approval && /^(DOCTOR_APPROVED|DOCTOR_AUTO_APPROVED|MARKETING_REVIEW)$/.test(item.status)) step = 'approve_for_marketing';
+  // A possible duplicate is approved from its article view only, where the team confirms it is not a duplicate.
+  else if (item.require_marketing_approval && /^(DOCTOR_APPROVED|DOCTOR_AUTO_APPROVED|MARKETING_REVIEW)$/.test(item.status)) step = isPossibleDuplicate(item) ? null : 'approve_for_marketing';
   // A held article waits for a future month, so it is not marked published from the queue.
   else if (isReadyToPush(item) && !isHeld(item)) step = 'mark_live_on_website';
   return step && canAct(step) ? step : null;
@@ -523,9 +627,19 @@ function holdFlag(item: WorkItem): string {
 
 function practiceShareFlag(item: WorkItem): string {
   if (item.archived || !item.article_id) return '';
-  const count = practiceArticleCount(item);
+  if (isPossibleDuplicate(item)) {
+    const others = siteCompetitors(item);
+    const count = Math.max(others.length, Number(item.site_rival_count ?? 0));
+    const pick = duplicateRecommendation(item);
+    const isPick = pick?.item.work_item_id === item.work_item_id;
+    const advice = pick ? (isPick ? `Recommended to move forward: ${pick.reason}.` : `Recommended instead: ${doctorLabel(pick.item)}, because ${pick.reason}.`) : '';
+    const title = `${count} other article${count === 1 ? '' : 's'} for this practice's website${others.length ? ` (${others.map(doctorLabel).join('; ')})` : ''} this campaign. Only one should go to WordPress: archive or mark the others "Do not use", or hold them for a future month. ${advice}`;
+    const label = pick ? (isPick ? 'Possible duplicate · recommended' : `Possible duplicate · recommend ${pick.item.doctor_name || 'another article'}`) : 'Possible duplicate';
+    return `<span class="admin-flag admin-flag-duplicate" title="${escapeHtml(title)}">${escapeHtml(label)}</span>`;
+  }
+  const count = siteCompetitors(item).length + 1;
   if (count < 2) return '';
-  return `<span class="admin-flag admin-flag-muted" title="This practice's website (shared by any locations with the same website) has ${count} articles in this campaign. Consider holding the extra ones for a future month so they don\'t compete.">${count} articles on this practice's website this campaign</span>`;
+  return `<span class="admin-flag admin-flag-muted" title="This practice's website (shared by any locations with the same website) has ${count} articles in this campaign.">${count} articles on this practice's website this campaign</span>`;
 }
 
 function autoApprovalFlag(item: { marketing_auto_approved?: boolean; doctor_auto_approved?: boolean }): string {
@@ -1992,6 +2106,9 @@ type NextStepAction = {
   action: 'generate_article' | 'approve_for_doctor' | 'approve_for_marketing' | 'mark_live_on_website';
   // A saved interview on a topic the practice already has: it needs its own slug and hero image before drafting.
   needsOwnSlugAndImage?: boolean;
+  // Another article for the same website is in the campaign: explained above the form, and sending needs an extra
+  // confirmation that this one is not a duplicate.
+  duplicateWarning?: string;
   reasonRequired?: boolean;
   title: string;
   description: string;
@@ -2028,10 +2145,32 @@ function nextStepAction(detail: WorkItemDetail, enabledActions: string[]): { act
       success: 'Marked as published.',
     });
   }
+  const queued = (adminData?.overview.work_queue ?? []).find((entry) => entry.article_id && entry.article_id === item.article_id);
+  const duplicateWarning = queued && isPossibleDuplicate(queued) ? duplicateNotice(queued) : '';
+  // Approved, but it never reached WordPress: held back as a possible duplicate, or the send did not finish.
+  const approvedAt = Date.parse(String(item.marketing_approved_at ?? '').replace(' UTC', 'Z').replace(' ', 'T')) || 0;
+  if (item.article_id && item.require_marketing_approval && !m.onWordPress && m.articleStatus === 'MARKETING_APPROVED'
+    && (duplicateWarning || (approvedAt && Date.now() - approvedAt > 30 * 60_000))) {
+    return offer({
+      action: 'approve_for_marketing',
+      duplicateWarning,
+      title: 'Send to WordPress',
+      description: duplicateWarning
+        ? 'Marketing approved this article, but it was held back from WordPress because another article for the same website is in this campaign.'
+        : 'Marketing approved this article, but it has not reached WordPress. Send it again. Your name, reason, and the time are recorded.',
+      reasonLabel: 'Why should this article go to WordPress now?',
+      reasonPlaceholder: 'Chosen over the other article for this website because…',
+      confirmation: 'I confirm this exact article version is approved to go to WordPress.',
+      button: 'Send to WordPress',
+      pending: 'Sending to WordPress…',
+      success: 'Sent to WordPress.',
+    });
+  }
   if (item.article_id && m.doctorApproved && !m.marketingApproved && item.require_marketing_approval
     && /^(DOCTOR_APPROVED|DOCTOR_AUTO_APPROVED|MARKETING_REVIEW)$/.test(m.articleStatus)) {
     return offer({
       action: 'approve_for_marketing',
+      duplicateWarning,
       title: 'Approve for marketing and send to WordPress',
       description: 'Sends this exact article version to WordPress now instead of waiting for the marketing review link. If nobody responds, it is approved automatically 24 hours after the review was requested. Your name, reason, and the time are recorded.',
       reasonLabel: 'Why is this article approved without the marketing review link?',
@@ -2393,6 +2532,7 @@ function nextStepPanel(detail: WorkItemDetail, enabledActions: string[]): string
     <section class="admin-action-hook is-enabled">
       <strong>Push to the next step: ${escapeHtml(action.title)}</strong>
       <p>${escapeHtml(action.description)}</p>
+      ${action.duplicateWarning ? `<div class="admin-duplicate-notice" role="note">${action.duplicateWarning}</div>` : ''}
       <form id="admin-next-step-form" data-action="${escapeHtml(action.action)}">
         ${action.needsOwnSlugAndImage ? `
         <label>New WordPress URL slug<input name="wordpress_slug" required maxlength="${WORDPRESS_SLUG_MAX_LENGTH}" pattern="[a-z0-9]+(-[a-z0-9]+)*" autocomplete="off" spellcheck="false" placeholder="Example: oral-health-routine-habits" /><small>Lowercase letters, numbers, and hyphens. Must differ from the topic\u2019s slug.</small></label>
@@ -2400,6 +2540,7 @@ function nextStepPanel(detail: WorkItemDetail, enabledActions: string[]): string
         <label>Hero image alt text<input name="featured_image_alt_text" required minlength="8" /></label>` : ''}
         <label>${escapeHtml(action.reasonLabel)}<textarea name="reason" ${/^approve_for_/.test(action.action) ? 'required minlength="12"' : ''} rows="3" placeholder="${escapeHtml(action.reasonPlaceholder)}"></textarea></label>
         <label class="admin-confirm-check"><input name="confirmation" type="checkbox" required /> ${escapeHtml(action.confirmation)}</label>
+        ${action.duplicateWarning ? '<label class="admin-confirm-check"><input name="allow_duplicate" type="checkbox" required /> This is not a duplicate: send it to WordPress even though another article for this website is in the campaign.</label>' : ''}
         <button class="admin-primary-button" type="submit">${escapeHtml(action.button)}</button>
         <p class="admin-form-message" id="next-step-form-message" role="status"></p>
       </form>
@@ -2625,7 +2766,8 @@ async function submitNextStep(event: SubmitEvent, detail: WorkItemDetail, enable
     await postAdminCommand(action.action === 'generate_article'
       ? { action: action.action, interview_id: item.interview_id, campaign_id: item.campaign_id, doctor_id: item.doctor_id, reason: String(data.get('reason') ?? '').trim(), ...ownSlugAndImage }
       : { action: action.action, article_id: item.article_id, campaign_id: item.campaign_id, doctor_id: item.doctor_id,
-        expected_status: item.article_status, expected_version: item.current_version, reason: String(data.get('reason') ?? '').trim() });
+        expected_status: item.article_status, expected_version: item.current_version, reason: String(data.get('reason') ?? '').trim(),
+        ...(action.duplicateWarning && data.get('allow_duplicate') ? { allow_duplicate: true } : {}) });
     if (message) message.textContent = action.success;
     await initializeAdmin();
   } catch (error) {

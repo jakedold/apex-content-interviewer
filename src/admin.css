@@ -755,5 +755,9 @@
 
 .admin-flag-stalled { color: #8a2c0d; background: #fde4d6; }
 .admin-flag-held { color: #4b2a7a; background: #ece4f7; }
+.admin-flag-duplicate { color: #7a1f1f; background: #fbdede; font-weight: 700; }
+.admin-duplicate-notice { margin: 12px 0; padding: 12px 14px; border: 1px solid #f0b4b4; border-radius: 8px; background: #fff5f5; color: #5c1d1d; font-size: 12px; line-height: 1.5; }
+.admin-duplicate-notice p { margin: 6px 0 0; color: #5c1d1d; }
+.admin-duplicate-notice ul { margin: 6px 0 0; padding-left: 18px; }
 .admin-roster-notice { margin: 0 0 18px; }
 .admin-roster-notice ul { margin: 8px 0 0; padding-left: 18px; color: #5f4a20; font-size: 12px; line-height: 1.5; }

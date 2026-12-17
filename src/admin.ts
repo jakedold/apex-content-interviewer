@@ -93,6 +93,9 @@ type WorkItem = {
   // Articles this doctor had published on this website in earlier campaigns (sent through this app).
   doctor_site_articles?: number | null;
   doctor_site_last_published_at?: string | null;
+  // An interview saved as the doctor went (every 15 seconds) but never submitted with End Interview.
+  unsubmitted_words?: number | null;
+  unsubmitted_saved_at?: string | null;
 };
 
 type WorkflowEvent = {
@@ -104,6 +107,7 @@ type WorkflowEvent = {
   source_system: string | null;
   workflow_execution_id: string | null;
   severity: 'error' | 'success' | 'info';
+  payload?: string | null;
 };
 
 type CommunicationFailure = {
@@ -217,6 +221,8 @@ type WorkItemDetail = {
   approvals: Array<{ approval_id: string; approval_type: string; status: string; requested_at: string; deadline: string | null; responded_at: string | null; response: string | null }>;
   communications: Array<{ communication_id: string; communication_type: string; channel: string; recipient: string | null; status: string; sent_at: string | null; delivered_at: string | null }>;
   events: WorkflowEvent[];
+  // The longest interview the doctor saved as they went in this campaign but never submitted.
+  saved_progress?: { interview_id: string; topic_id: string | null; words: number | null; transcript: string | null; saved_at: string } | null;
 };
 
 type WorkItemDetailResponse = Pick<AdminResponse, 'viewer' | 'capabilities'> & { detail: WorkItemDetail };
@@ -436,7 +442,7 @@ const QUEUE_FILTERS: Array<[string, string, (item: WorkItem) => boolean]> = [
   // Approved automatically because nobody responded in time: give these a closer look before they are pushed live.
   ['auto_approved', 'Auto-approved', (item) => !item.archived && !item.live_on_website && Boolean(item.doctor_auto_approved || item.marketing_auto_approved)],
   ['published', 'Published', (item) => !item.archived && queueStage(item) === 'published'],
-  ['attention', 'Needs attention', (item) => !item.archived && (['errors', 'too_short'].includes(queueStage(item)) || Boolean(stalledReason(item)))],
+  ['attention', 'Needs attention', (item) => !item.archived && (['errors', 'too_short'].includes(queueStage(item)) || Boolean(stalledReason(item)) || Boolean(item.unsubmitted_words))],
   ['archived', 'Archived', (item) => Boolean(item.archived)],
   ['all', 'All', () => true],
 ];
@@ -642,6 +648,13 @@ function practiceShareFlag(item: WorkItem): string {
   return `<span class="admin-flag admin-flag-muted" title="This practice's website (shared by any locations with the same website) has ${count} articles in this campaign.">${count} articles on this practice's website this campaign</span>`;
 }
 
+// The doctor talked to the interviewer (saved as they went) but closed the page without clicking End Interview.
+function unsubmittedFlag(item: WorkItem): string {
+  if (item.archived || item.interview_id || !item.unsubmitted_words) return '';
+  const when = item.unsubmitted_saved_at ? `, last saved ${formatDate(item.unsubmitted_saved_at, true)}` : '';
+  return `<span class="admin-flag admin-flag-stalled" title="The doctor started the interview, and it was saved as they went, but they never clicked End Interview, so no article was written. Open it to add the saved interview as theirs, or resend the interview link.">Interview not submitted: ${escapeHtml(Number(item.unsubmitted_words).toLocaleString())} words saved${escapeHtml(when)}</span>`;
+}
+
 function autoApprovalFlag(item: { marketing_auto_approved?: boolean; doctor_auto_approved?: boolean }): string {
   const who = [item.doctor_auto_approved ? 'doctor' : '', item.marketing_auto_approved ? 'marketing' : ''].filter(Boolean);
   if (!who.length) return '';
@@ -669,7 +682,7 @@ function workItemRow(item: WorkItem): string {
       <td class="admin-select-cell">${canSelect(item) ? `<input type="checkbox" data-item-select="${escapeHtml(item.work_item_id)}" aria-label="Select ${escapeHtml(doctor)}" ${selectedWorkItems.has(item.work_item_id) ? 'checked' : ''} />` : ''}</td>
       <td><strong>${escapeHtml(doctor)}</strong><small>${escapeHtml(item.practice_name || 'Practice not assigned')}</small></td>
       <td><strong>${escapeHtml(item.topic_title)}</strong><small>${escapeHtml(item.campaign_name)}</small></td>
-      <td>${statusPill(isReadyToPush(item) ? 'READY_TO_PUSH' : item.status)}${archiveFlag(item)}${holdFlag(item)}${stalledFlag(item)}${autoApprovalFlag(item)}${practiceShareFlag(item)}${step ? `<small class="admin-next-step">Next: ${escapeHtml(queueStepLabels[step].verb)}</small>` : ''}</td>
+      <td>${statusPill(isReadyToPush(item) ? 'READY_TO_PUSH' : item.status)}${archiveFlag(item)}${holdFlag(item)}${stalledFlag(item)}${unsubmittedFlag(item)}${autoApprovalFlag(item)}${practiceShareFlag(item)}${step ? `<small class="admin-next-step">Next: ${escapeHtml(queueStepLabels[step].verb)}</small>` : ''}</td>
       <td><time datetime="${escapeHtml(item.updated_at)}">${escapeHtml(formatDate(item.updated_at, true))}</time></td>
       <td><button class="admin-text-button" type="button" data-view-item="${escapeHtml(item.work_item_id)}">View</button></td>
     </tr>`;
@@ -2334,6 +2347,46 @@ function resendLinksPanel(detail: WorkItemDetail, enabledActions: string[]): str
 const MIN_TRANSCRIPT_WORDS = 300;
 const countWords = (text: string): number => (text.trim() ? text.trim().split(/\s+/).length : 0);
 
+// An interview the doctor talked through (saved every 15 seconds) but never submitted with End Interview. With 300+
+// words it can be added as the doctor's interview through "Add a transcript" (filled in with one click).
+function savedProgressPanel(detail: WorkItemDetail): string {
+  const saved = detail.saved_progress;
+  if (!saved || detail.item.interview_id || !saved.transcript) return '';
+  const words = Number(saved.words ?? countWords(saved.transcript));
+  const topic = (detail.topics ?? []).find((entry) => entry.topic_id === saved.topic_id)?.topic_title;
+  const longEnough = words >= MIN_TRANSCRIPT_WORDS;
+  return `
+    <section class="admin-archive-panel admin-saved-progress">
+      <strong>Interview saved but not submitted</strong>
+      <p>The doctor talked with the interviewer${topic ? ` about “${escapeHtml(topic)}”` : ''} and it was saved as they went (${escapeHtml(words.toLocaleString())} words, last saved ${escapeHtml(formatDate(saved.saved_at, true))}), but they never clicked End Interview, so no article was written.
+      ${longEnough ? 'Read it below. If it looks complete, add it as their interview: the draft is written and sent to the doctor for review as usual.' : `It is under ${MIN_TRANSCRIPT_WORDS} words, which is too short for an article; resend the interview link instead.`}</p>
+      <details><summary>Read the saved interview</summary><pre class="admin-saved-transcript">${escapeHtml(saved.transcript)}</pre></details>
+      ${longEnough ? '<button class="admin-secondary-button" type="button" id="admin-use-saved-interview">Use this saved interview</button><p class="admin-form-message" id="admin-use-saved-message" role="status"></p>' : ''}
+    </section>`;
+}
+
+// Fills "Add a transcript" with the saved interview and its topic, for the team to check and submit.
+function useSavedInterview(detail: WorkItemDetail, content: HTMLElement): void {
+  const saved = detail.saved_progress;
+  const form = content.querySelector<HTMLFormElement>('#admin-add-transcript-form');
+  const message = content.querySelector<HTMLElement>('#admin-use-saved-message');
+  if (!saved?.transcript || !form) {
+    if (message) message.textContent = 'This interview can’t be added from here: the topic may already have an approved article, or your account can’t add transcripts.';
+    return;
+  }
+  const select = form.elements.namedItem('topic_id') as HTMLSelectElement | null;
+  if (select && saved.topic_id && Array.from(select.options).some((option) => option.value === saved.topic_id)) select.value = saved.topic_id;
+  const textarea = form.querySelector<HTMLTextAreaElement>('textarea[name="transcript"]');
+  if (textarea) {
+    textarea.value = saved.transcript;
+    textarea.dispatchEvent(new Event('input'));
+  }
+  const note = form.querySelector<HTMLTextAreaElement>('textarea[name="reason"]');
+  if (note && !note.value) note.value = 'Interview saved as the doctor went; they closed the page before clicking End Interview.';
+  form.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (message) message.textContent = 'Filled in below. Check the topic, then click “Add transcript and write the draft”.';
+}
+
 // Add a conversation recorded outside the voice interview (for example, a call with the doctor). It is saved as a
 // completed interview for one campaign topic and then drafted, sent to the doctor for review, and published like any
 // other interview. Offered on a doctor's row that has no interview yet.
@@ -2548,9 +2601,23 @@ function nextStepPanel(detail: WorkItemDetail, enabledActions: string[]): string
     </section>`;
 }
 
-function detailEventRow(event: WorkflowEvent): string {
+// Interview link opened and interview started: named in plain words, with the topic, instead of the raw record.
+function detailEventRow(event: WorkflowEvent, topics: WorkItemDetail['topics'] = []): string {
   const severity = event.severity || (/(failed|error)/i.test(event.event_type) ? 'error' : /(approved|published|completed)/i.test(event.event_type) ? 'success' : 'info');
-  return eventRow({ ...event, severity });
+  const label = ({ 'interview.link_validated': 'Interview link opened', 'interview.started': 'Interview started' } as Record<string, string>)[event.event_type];
+  if (!label) return eventRow({ ...event, severity });
+  let topicId = '';
+  try { topicId = String(JSON.parse(event.payload || '{}')?.topic_id ?? ''); } catch { topicId = ''; }
+  const topic = (topics ?? []).find((entry) => entry.topic_id === topicId)?.topic_title;
+  return `
+    <li class="admin-event admin-event-info">
+      <span class="admin-event-dot" aria-hidden="true"></span>
+      <div>
+        <strong>${escapeHtml(label)}</strong>
+        <p>${escapeHtml(topic ? `Topic: ${topic}` : 'Interview link')}</p>
+        <small>${escapeHtml(event.source_system || 'Unknown source')} · ${escapeHtml(formatDate(event.event_timestamp, true))}</small>
+      </div>
+    </li>`;
 }
 
 function detailCommunicationRow(communication: WorkItemDetail['communications'][number]): string {
@@ -2642,13 +2709,14 @@ function renderWorkItemDetail(response: WorkItemDetailResponse): void {
     </section>
     <section class="admin-content-panel" data-detail-panel="history">
       <h3>Workflow history</h3>
-      <ol class="admin-event-list admin-event-list-compact">${detail.events.length ? detail.events.map(detailEventRow).join('') : '<li class="admin-empty">No linked workflow events are recorded.</li>'}</ol>
+      <ol class="admin-event-list admin-event-list-compact">${detail.events.length ? detail.events.map((event) => detailEventRow(event, detail.topics)).join('') : '<li class="admin-empty">No linked workflow events are recorded.</li>'}</ol>
       <h3>Message activity</h3>
       <p class="admin-version-note">A sent status records the workflow’s send step; it does not confirm inbox placement.</p>
       <ol class="admin-event-list admin-event-list-compact">${detail.communications.length ? detail.communications.map(detailCommunicationRow).join('') : '<li class="admin-empty">No communication records are available for this work item.</li>'}</ol>
     </section>
     ${nextStepPanel(detail, response.capabilities.enabledActions)}
     ${resendPanel(detail, response.capabilities.enabledActions)}
+    ${savedProgressPanel(detail)}
     ${addTranscriptPanel(detail, response.capabilities.enabledActions)}
     ${resendLinksPanel(detail, response.capabilities.enabledActions)}
     ${holdPanel(detail, response.capabilities.enabledActions)}
@@ -2667,6 +2735,7 @@ function renderWorkItemDetail(response: WorkItemDetailResponse): void {
   content.querySelector<HTMLFormElement>('#admin-change-form')?.addEventListener('submit', (event) => void submitChangeRequest(event, detail));
   content.querySelector<HTMLFormElement>('#admin-resend-form')?.addEventListener('submit', (event) => void submitResend(event, detail));
   content.querySelector<HTMLFormElement>('#admin-resend-links-form')?.addEventListener('submit', (event) => void submitResendLinks(event, detail));
+  content.querySelector<HTMLButtonElement>('#admin-use-saved-interview')?.addEventListener('click', () => useSavedInterview(detail, content));
   const addTranscriptForm = content.querySelector<HTMLFormElement>('#admin-add-transcript-form');
   addTranscriptForm?.addEventListener('submit', (event) => void submitAddTranscript(event, detail));
   addTranscriptForm?.querySelector<HTMLTextAreaElement>('textarea[name="transcript"]')?.addEventListener('input', (event) => {

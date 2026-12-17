@@ -444,3 +444,10 @@ h1 {
   line-height: 1.5;
   color: #6d6e6e;
 }
+
+.autosave-note {
+  margin: 10px 0 0;
+  color: #5f6b70;
+  font-size: 0.9rem;
+  line-height: 1.5;
+}

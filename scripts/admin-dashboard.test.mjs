@@ -350,7 +350,7 @@ test('items that sit too long at one step are flagged as stalled and get their o
   const stalled = client.match(/function stalledReason[\s\S]*?\n}\n/)[0];
   for (const reason of ['no draft after 1 hour', 'rewrite not finished after 2 hours', 'in doctor review over 6 days', 'waiting for marketing over 2 days', 'not on WordPress after 2 hours']) assert.ok(stalled.includes(reason), reason);
   // Errors and stalled items share one "Needs attention" filter.
-  assert.match(client, /\['attention', 'Needs attention', \(item\) => !item\.archived && \(\['errors', 'too_short'\]\.includes\(queueStage\(item\)\) \|\| Boolean\(stalledReason\(item\)\)\)\]/);
+  assert.match(client, /\['attention', 'Needs attention', \(item\) => !item\.archived && \(\['errors', 'too_short'\]\.includes\(queueStage\(item\)\) \|\| Boolean\(stalledReason\(item\)\) \|\| Boolean\(item\.unsubmitted_words\)\)\]/);
   assert.match(client, /\$\{stalledFlag\(item\)\}/);
 });
 

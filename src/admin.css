@@ -761,3 +761,5 @@
 .admin-duplicate-notice ul { margin: 6px 0 0; padding-left: 18px; }
 .admin-roster-notice { margin: 0 0 18px; }
 .admin-roster-notice ul { margin: 8px 0 0; padding-left: 18px; color: #5f4a20; font-size: 12px; line-height: 1.5; }
+.admin-saved-progress details { font-size: 12px; color: #4d5a60; }
+.admin-saved-transcript { max-height: 260px; overflow: auto; white-space: pre-wrap; padding: 10px; border: 1px solid #dde4e8; border-radius: 6px; background: #fff; font: inherit; font-size: 12px; line-height: 1.5; }

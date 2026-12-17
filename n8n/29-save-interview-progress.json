@@ -1,0 +1,134 @@
+{
+  "name": "AAC - 29 - Save Interview Progress",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "aac/interview/progress",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2.1,
+      "position": [
+        -620,
+        80
+      ],
+      "id": "aac-29-receive-interview-progress",
+      "name": "Receive Interview Progress",
+      "webhookId": "aac-29-interview-progress"
+    },
+    {
+      "parameters": {
+        "projectId": {
+          "__rl": true,
+          "value": "apex-marketing-n8n",
+          "mode": "id"
+        },
+        "sqlQuery": "-- AAC 29: saves the interview so far, every 15 seconds while the doctor talks and once more if the page is closed, so an\n-- interview is not lost when the doctor closes the page without clicking End Interview. Nothing is submitted here: the\n-- interview is only completed (and the article written) by workflow 05 when the doctor clicks End Interview. A saved but\n-- unsubmitted interview appears in the dashboard, where the team can add it as the doctor's interview.\n-- Only for a valid, unused link; each save is an interview.progress_saved event under the interview's ID.\nCREATE TEMP TABLE valid_link AS\nSELECT il.link_id, il.campaign_id, il.doctor_id, il.topic_id, CONCAT('interview_', REPLACE(il.link_id, '-', '')) AS interview_id\nFROM `apex-marketing-n8n.automated_article_creation.interview_links` il\nWHERE il.secure_token_hash = TO_HEX(SHA256(@token))\n  AND il.expires_at > CURRENT_TIMESTAMP()\n  AND il.status IN ('READY', 'OPENED')\n  AND il.used_at IS NULL\nQUALIFY ROW_NUMBER() OVER (ORDER BY il.created_at DESC) = 1;\n\nINSERT INTO `apex-marketing-n8n.automated_article_creation.workflow_events`\n(event_id, entity_type, entity_id, event_type, event_timestamp, source_system, workflow_execution_id, payload)\nSELECT GENERATE_UUID(), 'interview', interview_id, 'interview.progress_saved', CURRENT_TIMESTAMP(), 'browser+n8n', NULL,\n  TO_JSON(STRUCT(link_id, campaign_id, doctor_id, topic_id, SAFE_CAST(@started_at AS TIMESTAMP) AS started_at,\n    ARRAY_LENGTH(REGEXP_EXTRACT_ALL(TRIM(@transcript), r'\\S+')) AS words, @transcript AS transcript))\nFROM valid_link\nWHERE LENGTH(TRIM(@transcript)) BETWEEN 1 AND 200000;\n\nSELECT IF(COUNT(*) > 0, 'true', 'false') AS saved FROM valid_link;",
+        "options": {
+          "location": "US",
+          "queryParameters": {
+            "namedParameters": [
+              {
+                "name": "token",
+                "value": "={{ $json.body.token }}"
+              },
+              {
+                "name": "transcript",
+                "value": "={{ $json.body.transcript }}"
+              },
+              {
+                "name": "started_at",
+                "value": "={{ $json.body.started_at }}"
+              }
+            ]
+          }
+        }
+      },
+      "type": "n8n-nodes-base.googleBigQuery",
+      "typeVersion": 2.1,
+      "position": [
+        -340,
+        80
+      ],
+      "id": "aac-29-save-interview-progress",
+      "name": "Save Interview Progress",
+      "retryOnFail": true,
+      "maxTries": 2,
+      "waitBetweenTries": 1000
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ { \"saved\": $json.saved === 'true' || $json.saved === true } }}",
+        "options": {
+          "responseCode": 200,
+          "responseHeaders": {
+            "entries": [
+              {
+                "name": "Cache-Control",
+                "value": "no-store"
+              }
+            ]
+          }
+        }
+      },
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.5,
+      "position": [
+        -60,
+        80
+      ],
+      "id": "aac-29-return-progress-result",
+      "name": "Return Progress Result"
+    },
+    {
+      "parameters": {
+        "content": "## AAC - 29 - Save Interview Progress\nThe interview page sends the interview so far every 15 seconds and when the page is closed (through the app's /api/progress). Each save is recorded as an `interview.progress_saved` event. Nothing is submitted or written here: the doctor still clicks **End Interview** (workflow 05). An interview that was saved but never submitted shows in the dashboard, where the team can add it as the doctor's interview.\n\n**Setup:** connect the BigQuery credential on **Save Interview Progress**, then activate this workflow.",
+        "height": 300,
+        "width": 520
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -620,
+        -280
+      ],
+      "id": "aac-29-notes",
+      "name": "Interview Progress Notes"
+    }
+  ],
+  "connections": {
+    "Receive Interview Progress": {
+      "main": [
+        [
+          {
+            "node": "Save Interview Progress",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save Interview Progress": {
+      "main": [
+        [
+          {
+            "node": "Return Progress Result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "none",
+    "saveManualExecutions": false
+  },
+  "tags": []
+}

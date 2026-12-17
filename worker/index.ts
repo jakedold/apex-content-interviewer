@@ -4,6 +4,9 @@ const ROUTES: Readonly<Record<string, string>> = {
   '/api/validate': '/webhook/aac/interview/validate',
   '/api/start': '/webhook/aac/interview/start',
   '/api/complete': '/webhook/aac/interview/complete',
+  // Saves the interview so far every 15 seconds and when the page closes (workflow 29), so it is not lost if the
+  // doctor closes the page without clicking End Interview.
+  '/api/progress': '/webhook/aac/interview/progress',
   '/api/review/validate': '/webhook/aac/review/validate',
   '/api/review/respond': '/webhook/aac/review/respond',
   '/api/marketing-review/validate': '/webhook/aac/marketing-review/validate',

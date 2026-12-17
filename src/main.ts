@@ -73,6 +73,81 @@ let paused = false;
 let openingGuardActive = false;
 let interviewStartedAt: string | null = null;
 
+// Saving as the doctor goes: the interview so far is sent every 15 seconds while it runs (only when the transcript has
+// changed), and once more if the page is closed or hidden, so closing the page without clicking End Interview does not
+// lose it. Nothing is submitted this way; the interview is only submitted (and the article written) when the doctor
+// clicks End Interview. A saved but unsubmitted interview shows in the dashboard for the team.
+const AUTOSAVE_INTERVAL_MS = 15_000;
+let autosaveTimer: number | undefined;
+let autosaveToken = '';
+let lastSavedTranscript = '';
+// The finished interview, kept if submitting it fails, so "Try Saving Again" retries the same interview.
+let pendingCompletion: { token: string; transcript: string; history_json: string; started_at: string; completed_at: string } | null = null;
+
+function interviewSoFar(): string {
+  if (pendingCompletion) return pendingCompletion.transcript;
+  return liveSession ? historyToTranscript(liveSession.history) : '';
+}
+
+async function saveProgress(): Promise<boolean> {
+  const text = interviewSoFar();
+  if (!autosaveToken || !text.trim() || text === lastSavedTranscript) return false;
+  try {
+    await postJson('/api/progress', { token: autosaveToken, transcript: text, started_at: interviewStartedAt });
+    lastSavedTranscript = text;
+    return true;
+  } catch (error) {
+    console.warn('Interview progress was not saved; trying again shortly.', error);
+    return false;
+  }
+}
+
+// When the page is closed or hidden: a request the browser finishes even after the page is gone.
+function saveProgressOnLeave(): void {
+  const text = interviewSoFar();
+  if (!autosaveToken || !text.trim() || text === lastSavedTranscript) return;
+  const body = JSON.stringify({ token: autosaveToken, transcript: text, started_at: interviewStartedAt });
+  const sent = typeof navigator.sendBeacon === 'function'
+    && navigator.sendBeacon('/api/progress', new Blob([body], { type: 'application/json' }));
+  if (!sent) {
+    void fetch('/api/progress', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body, keepalive: true }).catch(() => undefined);
+  }
+  lastSavedTranscript = text;
+}
+
+function startAutosave(token: string, note: HTMLElement): void {
+  stopAutosave();
+  autosaveToken = token;
+  lastSavedTranscript = '';
+  note.hidden = false;
+  note.textContent = 'Your answers are saved automatically as you go. When you’re finished, click End Interview to submit.';
+  autosaveTimer = window.setInterval(() => {
+    void saveProgress().then((saved) => {
+      if (saved) {
+        const time = new Date().toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        note.textContent = `Your answers are saved automatically as you go (last saved ${time}). When you’re finished, click End Interview to submit.`;
+      }
+    });
+  }, AUTOSAVE_INTERVAL_MS);
+}
+
+function stopAutosave(): void {
+  if (autosaveTimer !== undefined) window.clearInterval(autosaveTimer);
+  autosaveTimer = undefined;
+}
+
+window.addEventListener('pagehide', saveProgressOnLeave);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'hidden') saveProgressOnLeave();
+});
+// Asks "Leave site?" while an interview is running or not yet submitted.
+window.addEventListener('beforeunload', (event) => {
+  if (connected || pendingCompletion) {
+    event.preventDefault();
+    event.returnValue = '';
+  }
+});
+
 function getPathToken(route: 'interview' | 'review' | 'marketing-review'): string {
   const match = window.location.pathname.match(new RegExp(`^/${route}/([^/]+)/?$`));
   if (match?.[1]) return decodeURIComponent(match[1]);
@@ -441,6 +516,7 @@ function renderInterview(context: InterviewContext, token: string): void {
         <button id="pause-button" class="secondary-button" type="button" hidden>Pause Interview</button>
       </div>
       <div id="status" class="status" aria-live="polite">Your microphone will be requested when you begin.</div>
+      <p id="autosave-note" class="autosave-note" hidden></p>
       <section id="live-transcript-panel" class="live-transcript" hidden>
         <div class="live-transcript-heading">
           <strong>Live transcript</strong>
@@ -455,7 +531,8 @@ function renderInterview(context: InterviewContext, token: string): void {
   const status = document.querySelector<HTMLDivElement>('#status');
   const transcriptPanel = document.querySelector<HTMLElement>('#live-transcript-panel');
   const transcript = document.querySelector<HTMLElement>('#live-transcript');
-  if (!button || !pauseButton || !status || !transcriptPanel || !transcript) {
+  const autosaveNote = document.querySelector<HTMLElement>('#autosave-note');
+  if (!button || !pauseButton || !status || !transcriptPanel || !transcript || !autosaveNote) {
     throw new Error('Interview controls not found.');
   }
 
@@ -477,40 +554,47 @@ function renderInterview(context: InterviewContext, token: string): void {
   });
 
   button.addEventListener('click', async () => {
-    if (connected && liveSession) {
+    // End Interview, or "Try Saving Again" after a failed submit (which retries the same finished interview).
+    if ((connected && liveSession) || pendingCompletion) {
       button.disabled = true;
       pauseButton.disabled = true;
       button.textContent = 'Saving Interview';
       status.innerHTML = `<span class="spinner spinner-small" aria-hidden="true"></span> Finishing the transcript and saving your interview...`;
 
       try {
-        const finalHistory = await waitForTranscriptSettle(liveSession);
-        const transcript = historyToTranscript(finalHistory);
-        const completedAt = new Date().toISOString();
+        if (!pendingCompletion && liveSession) {
+          const finalHistory = await waitForTranscriptSettle(liveSession);
+          const completedAt = new Date().toISOString();
+          pendingCompletion = {
+            token,
+            transcript: historyToTranscript(finalHistory),
+            history_json: JSON.stringify(finalHistory),
+            started_at: interviewStartedAt ?? completedAt,
+            completed_at: completedAt,
+          };
+          liveSession.close();
+          connected = false;
+          paused = false;
+          openingGuardActive = false;
+        }
+        stopAutosave();
 
-        liveSession.close();
-        connected = false;
-        paused = false;
-        openingGuardActive = false;
-
-        const completion = await postJson<CompletionResponse>('/api/complete', {
-          token,
-          transcript,
-          history_json: JSON.stringify(finalHistory),
-          started_at: interviewStartedAt ?? completedAt,
-          completed_at: completedAt,
-        });
+        const completion = await postJson<CompletionResponse>('/api/complete', { ...pendingCompletion });
 
         const saved = completion.valid === true || completion.valid === 'true';
         if (!saved) throw new Error(completion.error || 'The interview could not be saved.');
 
+        pendingCompletion = null;
+        autosaveToken = '';
         liveSession = null;
         renderComplete(context);
       } catch (error) {
         console.error(error);
+        // Keep a saved copy of the finished interview in case the doctor closes the page instead of retrying.
+        void saveProgress();
         status.textContent = error instanceof Error ? error.message : 'Unable to save the interview.';
         button.disabled = false;
-        pauseButton.disabled = false;
+        pauseButton.hidden = true;
         button.textContent = 'Try Saving Again';
       }
       return;
@@ -581,6 +665,7 @@ function renderInterview(context: InterviewContext, token: string): void {
       liveSession.mute(true);
       button.disabled = false;
       button.textContent = 'End Interview';
+      startAutosave(token, autosaveNote);
       pauseButton.hidden = false;
       pauseButton.disabled = true;
       pauseButton.textContent = 'Pause Interview';
@@ -595,6 +680,7 @@ function renderInterview(context: InterviewContext, token: string): void {
       status.textContent = error instanceof Error ? error.message : 'Unable to start the interview.';
       button.disabled = false;
       button.textContent = 'Try Again';
+      stopAutosave();
       liveSession?.close();
       liveSession = null;
       connected = false;

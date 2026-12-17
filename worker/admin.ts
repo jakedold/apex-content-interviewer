@@ -221,6 +221,24 @@ site_doctor_history AS (
   JOIN site_article_rows h ON h.campaign_id != c.campaign_id AND h.status = 'PUBLISHED'
   GROUP BY c.campaign_id, h.site_key, h.doctor_id
 ),
+-- Interviews saved as they went (workflow 29, every 15 seconds) but never submitted with End Interview: the longest
+-- attempt per doctor and campaign, unless the doctor has since completed an interview (or the team added one).
+unsubmitted_interviews AS (
+  SELECT * FROM (
+    SELECT e.entity_id AS interview_id, JSON_VALUE(e.payload, '$.campaign_id') AS campaign_id,
+      JSON_VALUE(e.payload, '$.doctor_id') AS doctor_id, SAFE_CAST(JSON_VALUE(e.payload, '$.words') AS INT64) AS words,
+      e.event_timestamp AS saved_at
+    FROM ${table('workflow_events')} e
+    LEFT JOIN ${table('interviews')} si ON si.interview_id = e.entity_id
+    WHERE e.entity_type = 'interview' AND e.event_type = 'interview.progress_saved' AND si.interview_id IS NULL
+      AND e.event_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 120 DAY)
+  ) u
+  LEFT JOIN (SELECT campaign_id AS done_campaign_id, doctor_id AS done_doctor_id, MAX(completed_at) AS last_completed_at
+    FROM ${table('interviews')} WHERE completed_at IS NOT NULL GROUP BY campaign_id, doctor_id) done
+    ON done.done_campaign_id = u.campaign_id AND done.done_doctor_id = u.doctor_id
+  WHERE done.last_completed_at IS NULL OR done.last_completed_at < u.saved_at
+  QUALIFY ROW_NUMBER() OVER (PARTITION BY u.campaign_id, u.doctor_id ORDER BY u.words DESC, u.saved_at DESC) = 1
+),
 queue_rows AS (
   SELECT CONCAT(cd.campaign_id, ':', cd.doctor_id, IF(i.interview_id IS NULL, '', CONCAT(':', i.interview_id))) AS work_item_id,
     cd.campaign_id, c.campaign_name, cd.doctor_id, d.doctor_name, d.credentials,
@@ -229,6 +247,9 @@ queue_rows AS (
     -- Interview length; under 300 words is too short to write an article (the same minimum the draft step enforces).
     IF(i.interview_id IS NULL, NULL, ARRAY_LENGTH(REGEXP_EXTRACT_ALL(TRIM(COALESCE(i.transcript, '')), r'\\S+'))) AS transcript_words,
     i.completed_at AS interview_completed_at,
+    -- An interview saved as it went but not submitted (only on a doctor's row with no interview yet).
+    IF(i.interview_id IS NULL, ui.words, NULL) AS unsubmitted_words,
+    IF(i.interview_id IS NULL, ui.saved_at, NULL) AS unsubmitted_saved_at,
     -- Other articles competing for the same website this campaign, and whether an administrator cleared this one to send anyway.
     COALESCE(sr.rival_count, 0) AS site_rival_count,
     dc.article_id IS NOT NULL AS duplicate_cleared,
@@ -269,6 +290,7 @@ queue_rows AS (
   LEFT JOIN interview_articles a ON a.join_key = COALESCE(i.interview_id, CONCAT('no-interview:', cd.campaign_id, ':', cd.doctor_id))
   LEFT JOIN live_articles la ON la.entity_id = a.article_id
   LEFT JOIN site_rivals sr ON sr.article_id = a.article_id
+  LEFT JOIN unsubmitted_interviews ui ON ui.campaign_id = cd.campaign_id AND ui.doctor_id = cd.doctor_id
   LEFT JOIN duplicate_cleared dc ON dc.article_id = a.article_id
   LEFT JOIN site_doctor_history sh ON sh.campaign_id = cd.campaign_id AND sh.site_key = ${siteKeySql('p')} AND sh.doctor_id = cd.doctor_id
   LEFT JOIN queue_archive wa ON wa.work_item_id = CONCAT(cd.campaign_id, ':', cd.doctor_id, IF(i.interview_id IS NULL, '', CONCAT(':', i.interview_id)))
@@ -284,6 +306,8 @@ event_rows AS (
     CASE WHEN REGEXP_CONTAINS(LOWER(event_type), r'(failed|error)') THEN 'error'
       WHEN REGEXP_CONTAINS(LOWER(event_type), r'(approved|published|completed)') THEN 'success' ELSE 'info' END AS severity
   FROM ${table('workflow_events')} WHERE event_timestamp >= TIMESTAMP_SUB(CURRENT_TIMESTAMP(), INTERVAL 90 DAY)
+    -- Saved every 15 seconds during an interview; too many to list.
+    AND event_type != 'interview.progress_saved'
 ),
 communication_failures AS (
   SELECT communication_id, doctor_id, article_id, campaign_id, communication_type, channel, recipient, status, sent_at
@@ -538,8 +562,26 @@ SELECT TO_JSON_STRING(STRUCT(
   ARRAY(SELECT AS STRUCT communication_id, communication_type, channel, recipient, status, sent_at, delivered_at
     FROM ${table('communications')} WHERE campaign_id = @campaign_id AND doctor_id = @doctor_id ORDER BY sent_at DESC LIMIT 50) AS communications,
   ARRAY(SELECT AS STRUCT event_id, entity_type, entity_id, event_type, event_timestamp, source_system, workflow_execution_id, TO_JSON_STRING(payload) payload
-    FROM ${table('workflow_events')} WHERE entity_id IN (@campaign_id, @doctor_id, CONCAT(@campaign_id, ':', @doctor_id), CONCAT(@campaign_id, ':', @doctor_id, ':', @interview_id), COALESCE((SELECT interview_id FROM item LIMIT 1), ''), COALESCE((SELECT article_id FROM item LIMIT 1), ''))
-    ORDER BY event_timestamp DESC LIMIT 100) AS events
+    FROM ${table('workflow_events')}
+    WHERE event_type != 'interview.progress_saved'
+      AND (entity_id IN (@campaign_id, @doctor_id, CONCAT(@campaign_id, ':', @doctor_id), CONCAT(@campaign_id, ':', @doctor_id, ':', @interview_id), COALESCE((SELECT interview_id FROM item LIMIT 1), ''), COALESCE((SELECT article_id FROM item LIMIT 1), ''))
+        -- This doctor's interview links being opened, and interviews started, in this campaign (any topic).
+        OR (event_type IN ('interview.link_validated', 'interview.started')
+          AND JSON_VALUE(payload, '$.campaign_id') = @campaign_id AND JSON_VALUE(payload, '$.doctor_id') = @doctor_id))
+    ORDER BY event_timestamp DESC LIMIT 100) AS events,
+  -- The longest interview this doctor saved as they went in this campaign but never submitted (workflow 29), so the
+  -- team can add it as the doctor's interview. Left out once the doctor has completed an interview since.
+  (SELECT AS STRUCT e.entity_id AS interview_id, JSON_VALUE(e.payload, '$.topic_id') AS topic_id,
+      SAFE_CAST(JSON_VALUE(e.payload, '$.words') AS INT64) AS words, JSON_VALUE(e.payload, '$.transcript') AS transcript,
+      e.event_timestamp AS saved_at
+    FROM ${table('workflow_events')} e
+    LEFT JOIN ${table('interviews')} si ON si.interview_id = e.entity_id
+    LEFT JOIN (SELECT MAX(completed_at) AS last_completed_at FROM ${table('interviews')}
+      WHERE campaign_id = @campaign_id AND doctor_id = @doctor_id) done ON TRUE
+    WHERE e.entity_type = 'interview' AND e.event_type = 'interview.progress_saved' AND si.interview_id IS NULL
+      AND JSON_VALUE(e.payload, '$.campaign_id') = @campaign_id AND JSON_VALUE(e.payload, '$.doctor_id') = @doctor_id
+      AND e.event_timestamp > COALESCE(done.last_completed_at, TIMESTAMP '1970-01-01')
+    ORDER BY SAFE_CAST(JSON_VALUE(e.payload, '$.words') AS INT64) DESC, e.event_timestamp DESC LIMIT 1) AS saved_progress
 )) AS payload FROM item LIMIT 1;`;
 }
 

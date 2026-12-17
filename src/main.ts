@@ -169,7 +169,17 @@ async function postJson<T>(url: string, body: Record<string, unknown>): Promise<
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
-  const data: unknown = await response.json();
+  // An empty or non-JSON reply means a step behind the page failed; say so plainly instead of a parsing error.
+  const text = await response.text();
+  let data: unknown = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  if (data === null) {
+    throw new Error('Something went wrong on our end. Please try again in a few minutes, or reply to your invitation email and we\'ll help.');
+  }
   if (!response.ok) {
     const errorData = data && typeof data === 'object'
       ? data as { error?: string; message?: string }

@@ -106,3 +106,17 @@ test('the dashboard shows unsubmitted interviews, offers to add them, and lists 
   assert.match(client, /id="admin-use-saved-interview"/);
   assert.match(client, /detail\.events\.map\(\(event\) => detailEventRow\(event, detail\.topics\)\)/);
 });
+
+test('event rows written with QUALIFY type the empty execution ID as text (BigQuery rejects an untyped NULL there)', async () => {
+  const { readdirSync } = await import('node:fs');
+  for (const file of readdirSync(new URL('../n8n/', import.meta.url)).filter((name) => name.endsWith('.json'))) {
+    const wf = JSON.parse(read(`n8n/${file}`));
+    for (const step of wf.nodes) {
+      const sql = String(step.parameters?.sqlQuery ?? '');
+      for (const match of sql.matchAll(/INSERT INTO `[^`]*workflow_events`\s*\([^)]*\)\s*SELECT([\s\S]*?)(?:;|$)/g)) {
+        if (/QUALIFY/.test(match[1])) assert.doesNotMatch(match[1], /,\s*NULL\s*,/, `${file}: ${step.name}`);
+      }
+    }
+  }
+  assert.match(page, /Something went wrong on our end/);
+});
